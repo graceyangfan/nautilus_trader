@@ -47,6 +47,7 @@
 //!
 //! Both `run()` (integrated event loop) and `start()` (manual lifecycle)
 //! follow this sequence.
+//! Startup aborts if a data or execution client returns a connection error.
 //!
 //! # Reconciliation
 //!
@@ -485,7 +486,7 @@ impl LiveNode {
         // Connect data clients first and flush instrument events into cache
         if let Err(e) = self.connect_data_phase(connection_deadline).await {
             return self
-                .abort_startup_with_error("Data client connection timed out", e)
+                .abort_startup_with_error("Data client connection failed", e)
                 .await;
         }
 
@@ -502,7 +503,7 @@ impl LiveNode {
 
         if let Err(e) = self.connect_exec_clients(connection_deadline).await {
             return self
-                .abort_startup_with_error("Execution client connection timed out", e)
+                .abort_startup_with_error("Execution client connection failed", e)
                 .await;
         }
 
@@ -1216,7 +1217,7 @@ impl LiveNode {
                 &mut data_cmd_rx,
             );
             let result = self
-                .abort_startup_with_error("Data client connection timed out", e)
+                .abort_startup_with_error("Data client connection failed", e)
                 .await;
             Self::drain_channels(
                 &mut time_evt_rx,
@@ -1278,7 +1279,7 @@ impl LiveNode {
             Ok(status) => status,
             Err(e) => {
                 let result = self
-                    .abort_startup_with_error("Execution client connection timed out", e)
+                    .abort_startup_with_error("Execution client connection failed", e)
                     .await;
                 Self::drain_channels(
                     &mut time_evt_rx,
@@ -2310,14 +2311,14 @@ impl LiveNode {
         let remaining = deadline.saturating_duration_since(dst::time::Instant::now());
         dst::time::timeout(remaining, self.kernel.connect_data_clients())
             .await
-            .map_err(|_| anyhow::anyhow!("data-connect timeout"))
+            .map_err(|_| anyhow::anyhow!("data-connect timeout"))?
     }
 
     async fn connect_exec_clients(&mut self, deadline: dst::time::Instant) -> anyhow::Result<()> {
         let remaining = deadline.saturating_duration_since(dst::time::Instant::now());
         dst::time::timeout(remaining, self.kernel.connect_exec_clients())
             .await
-            .map_err(|_| anyhow::anyhow!("exec-connect timeout"))
+            .map_err(|_| anyhow::anyhow!("exec-connect timeout"))?
     }
 
     /// Connects execution clients and checks all engines are connected.
@@ -8402,16 +8403,22 @@ mod tests {
         advance_clock(Duration::from_millis(101)).await;
         let exhausted = node.exec_manager.check_inflight_orders();
         assert!(exhausted.queries.is_empty());
-        assert!(
-            matches!(&exhausted.events[..], [OrderEventAny::Canceled(event)]
-            if event.client_order_id == client_order_id)
-        );
+        assert_command_timeout_event(&exhausted.events, client_order_id, policy, cancel);
         assert!(
             node.exec_manager
                 .take_submission_recovery_exhaustions()
                 .is_empty()
         );
         node.process_reconciliation_events(&exhausted.events);
+
+        let expected_status = match policy {
+            SubmissionRecoveryPolicy::ResolveLocally => OrderStatus::Canceled,
+            SubmissionRecoveryPolicy::RetainUnresolved if callback == "updated" => {
+                OrderStatus::Submitted
+            }
+            SubmissionRecoveryPolicy::RetainUnresolved => OrderStatus::Accepted,
+        };
+
         assert_eq!(
             node.kernel
                 .cache
@@ -8419,7 +8426,7 @@ mod tests {
                 .order(&client_order_id)
                 .unwrap()
                 .status(),
-            OrderStatus::Canceled
+            expected_status
         );
     }
 
@@ -11772,9 +11779,7 @@ mod tests {
         if repeated_report {
             assert!(second.events.is_empty());
         } else {
-            assert!(
-                matches!(&second.events[..], [OrderEventAny::Canceled(event)] if event.client_order_id == client_order_id)
-            );
+            assert_command_timeout_event(&second.events, client_order_id, policy, cancel);
         }
         assert!(
             node.exec_manager
@@ -11983,16 +11988,19 @@ mod tests {
         advance_clock(Duration::from_millis(101)).await;
         let exhausted = node.exec_manager.check_inflight_orders();
         assert!(exhausted.queries.is_empty());
-        assert!(
-            matches!(&exhausted.events[..], [OrderEventAny::Canceled(event)]
-                if event.client_order_id == client_order_id)
-        );
+        assert_command_timeout_event(&exhausted.events, client_order_id, policy, cancel);
         assert!(
             node.exec_manager
                 .take_submission_recovery_exhaustions()
                 .is_empty()
         );
         node.process_reconciliation_events(&exhausted.events);
+
+        let expected_status = match policy {
+            SubmissionRecoveryPolicy::ResolveLocally => OrderStatus::Canceled,
+            SubmissionRecoveryPolicy::RetainUnresolved => OrderStatus::Submitted,
+        };
+
         assert_eq!(
             node.kernel
                 .cache
@@ -12000,7 +12008,7 @@ mod tests {
                 .order(&client_order_id)
                 .unwrap()
                 .status(),
-            OrderStatus::Canceled,
+            expected_status,
         );
     }
 
@@ -12481,11 +12489,8 @@ mod tests {
         let exhausted = node.exec_manager.check_inflight_orders();
         assert!(exhausted.queries.is_empty());
 
-        if cancel.is_some() {
-            assert!(
-                matches!(&exhausted.events[..], [OrderEventAny::Canceled(event)]
-                if event.client_order_id == client_order_id)
-            );
+        if let Some(cancel) = cancel {
+            assert_command_timeout_event(&exhausted.events, client_order_id, policy, cancel);
         } else {
             assert!(exhausted.events.is_empty());
         }
@@ -12494,6 +12499,32 @@ mod tests {
                 .take_submission_recovery_exhaustions()
                 .is_empty()
         );
+    }
+
+    fn assert_command_timeout_event(
+        events: &[OrderEventAny],
+        client_order_id: ClientOrderId,
+        policy: SubmissionRecoveryPolicy,
+        cancel: bool,
+    ) {
+        let [event] = events else {
+            panic!("Expected one command timeout event, was {events:?}");
+        };
+
+        let is_expected = match (policy, cancel) {
+            (SubmissionRecoveryPolicy::ResolveLocally, _) => {
+                matches!(event, OrderEventAny::Canceled(_))
+            }
+            (SubmissionRecoveryPolicy::RetainUnresolved, true) => {
+                matches!(event, OrderEventAny::CancelRejected(_))
+            }
+            (SubmissionRecoveryPolicy::RetainUnresolved, false) => {
+                matches!(event, OrderEventAny::ModifyRejected(_))
+            }
+        };
+
+        assert!(is_expected, "Unexpected command timeout event {event:?}");
+        assert_eq!(event.client_order_id(), client_order_id);
     }
 
     #[rstest]

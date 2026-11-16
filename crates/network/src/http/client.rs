@@ -78,6 +78,10 @@ pub(super) const REQUEST_TIMEOUT_MESSAGE: &str = "request deadline elapsed";
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HttpRedirectPolicy {
     /// Follow up to ten redirects.
+    ///
+    /// A redirect to another origin keeps only the `Accept`, `Accept-Encoding`, and `User-Agent`
+    /// request headers. The request fails when a redirect goes from HTTPS to HTTP, or when a
+    /// request with a body is redirected to another origin.
     #[default]
     Follow,
     /// Reject every redirect response.
@@ -214,10 +218,11 @@ impl HttpClient {
             let header_name = HeaderName::from_str(&key)
                 .map_err(|e| HttpClientError::Error(format!("Invalid header name '{key}': {e}")))?;
 
-            let header_value = HeaderValue::from_str(&value).map_err(|e| {
+            let mut header_value = HeaderValue::from_str(&value).map_err(|e| {
                 HttpClientError::Error(format!("Invalid header value for '{key}': {e}"))
             })?;
 
+            header_value.set_sensitive(true);
             header_map.insert(header_name, header_value);
         }
 
@@ -729,7 +734,7 @@ impl InnerHttpClient {
             header_map.insert(http::header::ACCEPT, HeaderValue::from_static("*/*"));
         }
 
-        let body = body.map(RequestBody::into_bytes).unwrap_or_default();
+        let body = body.map_or_default(RequestBody::into_bytes);
         let body_len = body.len();
         let query_len = url.query().map_or(0, str::len);
         let mut request = http::Request::new(Full::new(body));
@@ -1144,6 +1149,24 @@ mod tests {
 
     use super::*;
     use crate::logging::tests::capture_logs;
+
+    #[rstest]
+    fn test_debug_redacts_custom_default_headers() {
+        let client = HttpClient::builder()
+            .use_system_proxy(false)
+            .headers(HashMap::from([(
+                "kalshi-access-key".into(),
+                "HEADER_DEBUG_SECRET".into(),
+            )]))
+            .build()
+            .unwrap();
+        let header = &client.client.headers["kalshi-access-key"];
+        let debug = format!("{client:?}");
+
+        assert_eq!(header.to_str().unwrap(), "HEADER_DEBUG_SECRET");
+        assert!(header.is_sensitive());
+        assert!(!debug.contains("HEADER_DEBUG_SECRET"), "{debug}");
+    }
 
     #[rstest]
     #[case("ftp://127.0.0.1:1/resource")]

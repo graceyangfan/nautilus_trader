@@ -144,6 +144,8 @@ pub(crate) fn okx_reduce_only_wire_value(
         OKXInstrumentType::Spot | OKXInstrumentType::Margin => {
             if td_mode == OKXTradeMode::Cash {
                 Err("OKX cash orders do not support reduce-only instructions".to_string())
+            } else if instrument_type == OKXInstrumentType::Spot {
+                Err("OKX spot orders do not support reduce-only instructions".to_string())
             } else {
                 Ok(Some(true))
             }
@@ -332,7 +334,7 @@ pub(crate) fn validate_regular_order_params(
 /// - OKX implements IOC and FOK as order types rather than separate time-in-force parameters.
 /// - FOK is only supported with Limit orders (Market + FOK is not supported).
 /// - IOC with Market orders uses `OptimalLimitIoc`, with Limit orders uses Ioc.
-/// - GTD is supported via `expire_time` parameter.
+/// - GTD is not supported: OKX `expTime` is a request deadline, not an order expiry.
 pub const OKX_SUPPORTED_TIME_IN_FORCE: &[TimeInForce] = &[
     TimeInForce::Gtc, // Good Till Cancel (default)
     TimeInForce::Ioc, // Immediate or Cancel (mapped to OKXOrderType::Ioc or OptimalLimitIoc)
@@ -938,8 +940,22 @@ mod tests {
         None,
         Err("OKX cash orders do not support reduce-only instructions".to_string()),
     )]
-    #[case::margin(
+    #[case::spot_cross(
         OKXInstrumentType::Spot,
+        OKXTradeMode::Cross,
+        OrderSide::Sell,
+        None,
+        Err("OKX spot orders do not support reduce-only instructions".to_string()),
+    )]
+    #[case::spot_isolated(
+        OKXInstrumentType::Spot,
+        OKXTradeMode::Isolated,
+        OrderSide::Sell,
+        None,
+        Err("OKX spot orders do not support reduce-only instructions".to_string()),
+    )]
+    #[case::margin(
+        OKXInstrumentType::Margin,
         OKXTradeMode::Cross,
         OrderSide::Sell,
         None,

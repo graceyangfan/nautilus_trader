@@ -1040,7 +1040,7 @@ async fn test_request_instrument_failure_completes(#[case] reply: Value, #[case]
         .unwrap()
         .unwrap();
     let DataEvent::RequestFailed(failure) = event else {
-        panic!("expected instrument failure, got {event:?}");
+        panic!("expected instrument failure, was {event:?}");
     };
     assert_eq!(failure.request_id, request_id);
     assert!(failure.reason.contains(reason), "{}", failure.reason);

@@ -514,6 +514,10 @@ async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
             ('yield_curve', 'curve_name'),
             ('yield_curve', 'value'),
             ('instrument', 'info'),
+            ('instrument', 'underlying_instrument_id'),
+            ('instrument', 'exercise_style'),
+            ('instrument', 'settlement_type'),
+            ('account_event', 'info'),
             ('account_event', 'trader_id'),
             ('order_position_index', 'trader_id'),
             ('order_event', 'released_price'),
@@ -524,8 +528,7 @@ async fn check_schema_migrated(pool: &PgPool) -> Result<(), sqlx::Error> {
             ('order_event', 'info'),
             ('order_event', 'causation_id'),
             ('order_event', 'quantity_commission'),
-            ('position_event', 'reconciliation'),
-            ('position_event', 'info'),
+            ('position_event', 'reconciliation'), ('position_event', 'info'),
             ('position_event', 'causation_id'),
             ('position_event', 'quantity_commission')
             UNION ALL
@@ -830,21 +833,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     async fn load_instruments(&self) -> anyhow::Result<AHashMap<InstrumentId, InstrumentAny>> {
-        match DatabaseQueries::load_instruments(&self.pool).await {
-            Ok(items) => Ok(items
-                .into_iter()
-                .map(|instrument| (instrument.id(), instrument))
-                .collect()),
-            Err(e) => {
-                #[cfg(feature = "defi")]
-                if e.is::<crate::defi::IntegrityError>() {
-                    return Err(e);
-                }
-
-                log::error!("Failed to load_instruments: {e}");
-                Ok(AHashMap::new())
-            }
-        }
+        let instruments = DatabaseQueries::load_instruments(&self.pool).await?;
+        Ok(instruments
+            .into_iter()
+            .map(|instrument| (instrument.id(), instrument))
+            .collect())
     }
 
     async fn load_instrument_closes(

@@ -618,6 +618,7 @@ def remove_stale_top_level_adapter_stubs(root: Path) -> None:
 IDENTIFIER_MACRO_METHOD_FIXUPS = ClassMethodFixup(
     getters={"value"},
     staticmethods={"_safe_constructor", "from_str"},
+    renames={"safe_constructor": "_safe_constructor"},
 )
 
 INJECTABLE_STATICMETHODS = frozenset({"from_json", "from_msgpack"})
@@ -1171,6 +1172,7 @@ def _collect_identifier_macro_fixups(source: str, fixups: dict[str, ClassMethodF
         fixup = fixups.setdefault(class_name, ClassMethodFixup())
         fixup.getters.update(IDENTIFIER_MACRO_METHOD_FIXUPS.getters)
         fixup.staticmethods.update(IDENTIFIER_MACRO_METHOD_FIXUPS.staticmethods)
+        fixup.renames.update(IDENTIFIER_MACRO_METHOD_FIXUPS.renames)
 
 
 def pyclass_has_option(attribute: str, option: str) -> bool:
@@ -3115,6 +3117,13 @@ def inject_module_constants(root: Path, workspace_root: Path) -> None:
         new_names = [c.name for c in const_list if f"\n{c.name}:" not in content]
         if not new_names:
             continue
+
+        model_import = "from nautilus_trader import model"
+        if (
+            any(c.python_type.startswith("model.") for c in const_list)
+            and model_import not in content
+        ):
+            content = content.replace("__all__ =", f"{model_import}\n\n__all__ =", 1)
 
         content = _add_names_to_all(content, new_names)
 

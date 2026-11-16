@@ -128,6 +128,7 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
             &condition_ids,
             ResolveBatchErrorMode::StopOnFirstError,
             has_explicit_selector,
+            false,
         )
         .await;
         summary.fetched_markets = stats.fetched_markets;
@@ -360,13 +361,14 @@ pub(super) fn request_instrument(
                     params,
                 ),
             ))))
-        }).unwrap_or_else(|error| DataEvent::RequestFailed(DataRequestFailed {
+        }).unwrap_or_else(|e| DataEvent::RequestFailed(DataRequestFailed {
             request_id,
-            reason: format!("{error:#}"),
+            reason: format!("{e:#}"),
             response: None,
         }));
-        if let Err(error) = sender.send(event) {
-            log::error!("Failed to complete Polymarket instrument request {request_id}: {error}");
+
+        if let Err(e) = sender.send(event) {
+            log::error!("Failed to complete Polymarket instrument request {request_id}: {e}");
         }
     })?;
     Ok(())

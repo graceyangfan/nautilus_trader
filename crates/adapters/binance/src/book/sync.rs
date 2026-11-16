@@ -74,6 +74,7 @@ pub(crate) struct DepthUpdate {
 /// A REST depth snapshot ready to seed a book.
 ///
 /// Snapshot deltas without a venue event time take the first replayed diff's event time.
+/// Replayed diffs take the snapshot's `ts_init` when their own is earlier.
 #[derive(Debug)]
 pub(crate) struct DepthSnapshot {
     pub(crate) last_update_id: u64,
@@ -240,10 +241,14 @@ impl BookSyncTracker {
             set_event_time(&mut snapshot_deltas, first.ts_event);
         }
 
+        // Buffered diffs can predate the snapshot response but only apply once it is accepted, so
+        // raise their ts_init to keep ts_init order equal to emission order
+        let snapshot_ts_init = snapshot_deltas.ts_init;
         self.send(snapshot_deltas);
         let replayed_count = replay.len();
 
-        for deltas in replay {
+        for mut deltas in replay {
+            raise_init_time(&mut deltas, snapshot_ts_init);
             self.send(deltas);
         }
 
@@ -380,14 +385,21 @@ fn set_event_time(deltas: &mut OrderBookDeltas, ts_event: UnixNanos) {
     }
 }
 
+fn raise_init_time(deltas: &mut OrderBookDeltas, ts_init: UnixNanos) {
+    deltas.ts_init = deltas.ts_init.max(ts_init);
+
+    for delta in &mut deltas.deltas {
+        delta.ts_init = delta.ts_init.max(ts_init);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroU32;
 
     use nautilus_model::{
         data::{BookOrder, OrderBookDelta},
-        enums::{BookAction, BookType, OrderSide, RecordFlag},
-        orderbook::OrderBook,
+        enums::{BookAction, OrderSide, RecordFlag},
         types::{Price, Quantity},
     };
     use rstest::rstest;
@@ -592,59 +604,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::spot(DepthSequencing::Spot)]
-    #[case::futures(DepthSequencing::Futures)]
-    fn recovery_preserves_earlier_diff_timestamps_after_later_rest_snapshot(
-        #[case] sequencing: DepthSequencing,
-    ) {
-        let (tracker, mut rx) = tracker(sequencing);
-        tracker.subscribe(instrument_id());
-        let update = |first, last, previous| match sequencing {
-            DepthSequencing::Spot => spot_update(first, last),
-            DepthSequencing::Futures => futures_update(first, last, previous),
-        };
-        let recovery = tracker
-            .handle_update(instrument_id(), update(95, 100, 90))
-            .unwrap();
-        let first = update(101, 101, 100);
-        let second = update(102, 102, 101);
-        tracker.handle_update(instrument_id(), first.clone());
-        tracker.handle_update(instrument_id(), second.clone());
-        let mut baseline = snapshot(100, matches!(sequencing, DepthSequencing::Futures));
-
-        for row in &mut baseline.deltas.deltas {
-            row.ts_init = 300_000.into();
-        }
-        baseline.deltas = OrderBookDeltas::new(instrument_id(), baseline.deltas.deltas);
-
-        accept(&tracker, &recovery, baseline).unwrap();
-        let mut live = update(103, 103, 102);
-        let mut frame = live.deltas.take().unwrap();
-
-        for row in &mut frame.deltas {
-            row.ts_init = 400_000.into();
-        }
-        live.deltas = Some(OrderBookDeltas::new(instrument_id(), frame.deltas));
-        assert!(tracker.handle_update(instrument_id(), live).is_none());
-        let frames = received(&mut rx);
-
-        assert!(recovery.is_accepted());
-        assert_eq!(sequences(&frames), vec![100, 101, 102, 103]);
-        assert_eq!(frames[0].ts_init.as_u64(), 300_000);
-        assert_eq!(frames[1], first.deltas.unwrap());
-        assert_eq!(frames[2], second.deltas.unwrap());
-        assert_eq!(frames[3].ts_init.as_u64(), 400_000);
-        let mut book = OrderBook::new(instrument_id(), BookType::L2_MBP);
-
-        for frame in &frames {
-            book.apply_deltas(frame).unwrap();
-        }
-        assert_eq!(book.sequence, 103);
-        assert_eq!(book.best_bid_price(), Some(Price::from("100.00")));
-        assert_eq!(book.best_ask_price(), Some(Price::from("101.00")));
-    }
-
-    #[rstest]
     fn accepted_snapshot_replays_bridging_diffs_then_streams_live() {
         let (tracker, mut rx) = tracker(DepthSequencing::Spot);
         tracker.subscribe(instrument_id());
@@ -670,6 +629,49 @@ mod tests {
                 .all(|delta| delta.ts_event == received[1].ts_event)
         );
         assert_eq!(received[0].ts_init, UnixNanos::from(9_u64));
+    }
+
+    #[rstest]
+    fn replayed_diffs_do_not_precede_snapshot_ts_init() {
+        let (tracker, mut rx) = tracker(DepthSequencing::Spot);
+        tracker.subscribe(instrument_id());
+        let recovery = tracker
+            .handle_update(instrument_id(), spot_update(101, 101))
+            .unwrap();
+        tracker.handle_update(instrument_id(), spot_update(102, 102));
+        tracker.handle_update(instrument_id(), spot_update(103, 104));
+
+        // The snapshot response arrives after the first two diffs are buffered and before the third
+        let snapshot_ts_init = UnixNanos::from(103_000_u64);
+        let mut depth_snapshot = snapshot(100, false);
+        depth_snapshot.deltas.ts_init = snapshot_ts_init;
+        for delta in &mut depth_snapshot.deltas.deltas {
+            delta.ts_init = snapshot_ts_init;
+        }
+
+        accept(&tracker, &recovery, depth_snapshot).unwrap();
+
+        let received = received(&mut rx);
+        assert_eq!(sequences(&received), vec![100, 101, 102, 104]);
+        assert_eq!(received[0].ts_init, snapshot_ts_init);
+
+        for deltas in &received[1..3] {
+            assert_eq!(deltas.ts_init, snapshot_ts_init);
+            assert!(
+                deltas
+                    .deltas
+                    .iter()
+                    .all(|delta| delta.ts_init == snapshot_ts_init)
+            );
+        }
+
+        assert_eq!(received[1].ts_event, UnixNanos::from(101_000_u64));
+        assert_eq!(received[3].ts_init, UnixNanos::from(104_001_u64));
+        assert!(
+            received
+                .windows(2)
+                .all(|pair| pair[0].ts_init <= pair[1].ts_init)
+        );
     }
 
     #[rstest]
