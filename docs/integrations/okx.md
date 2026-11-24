@@ -689,6 +689,8 @@ so the generated value fits within the OKX limit.
 requires the `cancel-advance-algos` endpoint for cancellation.
 :::
 
+See [chase trigger orders](#chase-trigger-orders) for futures and swaps.
+
 ### Spread orders
 
 OKX spread instruments use a separate spread trading order book and API family. The
@@ -891,6 +893,61 @@ instrument-based IDs. See [Cache purging](../concepts/cache.md#bulk-purges) and
 [Reconciliation](#reconciliation).
 :::
 
+#### Spot position reports
+
+With `SPOT` or `MARGIN` in the execution client's `instrument_types` (`SPOT` is the default), set
+`use_spot_position_reports=True` to report net spot wallet balances as positions.
+
+- **Pairs**: Each loaded spot pair quoted in `spot_positions_quote_currency` (default `USDT`) reports
+  its base currency net balance. Pairs with another quote currency get no report, so one balance
+  never appears on two pairs.
+- **Quantity**: The signed base currency `cashBal` comes from
+  [`GET /api/v5/account/balance`](https://www.okx.com/docs-v5/en/#trading-account-rest-api-get-balance),
+  including borrowing reflected in that balance. The adapter does not subtract `liab` again.
+  It sums rows for the same currency before rounding.
+- **Side and rounding**: Positive balances report `LONG`, and negative balances report `SHORT`.
+  The absolute balance is rounded down to the instrument's size precision. A balance that rounds
+  to zero gets no report in a request for all positions and a `FLAT` report in a targeted request.
+- **Entry price**: Reports carry no average entry price.
+- **Zero balances**: The client declares no bulk position coverage for spot. A cached position stays
+  open when its pair gets no report, including when the balance falls to zero.
+- **Failures**: The position report request fails when `cashBal` or `liab` cannot be parsed exactly,
+  the balance sum overflows or loses precision, the quantity cannot be represented, or the response
+  contains no account. No position reconciles from a failed request, including derivative positions
+  in the same request.
+- **Scope**: Reports cover wallet balances, including cross borrowing in Multi-currency margin mode.
+  For borrowing-backed reports, set `margin_mode=OKXMarginMode.CROSS`. An unset `margin_mode` routes
+  spot-margin orders as isolated, which these reports do not cover.
+  Assets and liabilities held in separate margin positions, such as isolated margin and Futures-mode
+  cross margin, are excluded. Borrowing in other account modes has not been validated against the
+  venue. The adapter does not check the account mode.
+- **OMS**: The option requires a `NETTING` OMS, because a balance is one net quantity per pair. The
+  client fails to build under `HEDGING`, where a quantity correction opens a new position and leaves
+  the cached position unchanged. A spot-only client defaults to `HEDGING`: set
+  `oms_type=OmsType.NETTING`, and use a netting OMS in the strategies that trade these pairs.
+- **Correction target**: A quantity correction goes to the strategy that lists the pair in
+  `external_order_instrument_ids`, or to `EXTERNAL` when no strategy claims it. See
+  [External order creation](../concepts/execution/reconciliation.md#external-order-creation). The
+  correction reduces a cached position only when the target strategy holds it under a netting OMS. It
+  opens an offsetting position, and leaves the cached position open, when another strategy holds the
+  position, when the target strategy overrides the OMS to `HEDGING`, or when the position opened
+  under `HEDGING` before the client changed to `NETTING`.
+
+:::warning
+The report covers the whole wallet cash balance of the base currency. This includes collateral and
+balances unrelated to any strategy. A strategy that closes reported positions can sell wallet assets
+or buy assets to cover wallet liabilities. Wallet changes without spot fills can trigger position
+corrections.
+
+Startup stops on an unresolved position when a reported balance has no cached position and the startup
+reports contain no fills that explain it, because the report has no entry price. If no fills explain a
+balance reversal, the correction closes the cached position, then startup stops because the opposite
+side has no entry price.
+To exclude balances you do not trade, set `LiveExecutionEngineConfig.reconciliation_instrument_ids`
+to the instruments you trade. See
+[Startup position validation](../concepts/execution/reconciliation.md#startup-position-validation).
+:::
+
 ### Trade modes and margin configuration
 
 Spot orders funded by cash use these trade modes (`tdMode`):
@@ -1011,8 +1068,10 @@ Conditional orders (OKX algo orders) use HTTP for commands and WebSocket for sta
   `orders-algo`. Trailing stops use `algo-advance`. Both deliver real-time updates.
 - **Cancellation**: HTTP while the algo parent is active.
 
-Once a triggered child becomes authoritative, cancellation and modification use its order ID and
-the regular WebSocket route. The Nautilus order identity stays unchanged.
+For standard algo orders, cancellation and modification use the regular child's order ID and the
+regular WebSocket route once the child becomes authoritative. For a [chase trigger](#chase-trigger-orders),
+the adapter cancels the spawned chase algo through HTTP and denies modification after the chase
+spawns. The Nautilus order identity stays unchanged in both cases.
 
 The `orders-algo` channel sends updates only, while `algo-advance` also sends a snapshot on
 subscription. The adapter keeps tracked order context across transport reconnects and deduplicates
@@ -1036,6 +1095,47 @@ OKX's `close_fraction` conditional-order parameter is not normalized to the gene
 contract. Do not add `OKX` to `full_position_exit_venues` based on `close_fraction`. Leave the venue unlisted
 so ordinary quantity and notional checks apply.
 :::
+
+#### Chase trigger orders
+
+Set `chase_params` when submitting a native `STOP_MARKET` order from a live OKX strategy. Use
+`GTC` and a contract quantity on a dated future (`FUTURES`) or perpetual swap (`SWAP`). When the
+trigger fires, OKX creates a chase algo that maintains a post-only order. The strategy keeps its
+original client order ID for fills and cancellation.
+
+Use decimal strings for the chase values. In this example, the working price follows the best bid
+or ask with a 0.2% offset.
+
+```python
+self.submit_order(
+    order,
+    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
+)
+```
+
+```rust
+use nautilus_core::params::Params;
+use serde_json::json;
+
+let params: Params = serde_json::from_value(json!({
+    "chase_params": {"chase_type": "ratio", "chase_val": "0.002"},
+}))?;
+self.submit_order(order, None, None, Some(params))?;
+```
+
+Set `chase_val` to `"0"` to follow the best bid or ask directly. The default `chase_type` is
+`"distance"`, an absolute price offset. Supply both `max_chase_type` and a positive `max_chase_val`
+to have OKX cancel when the chase reaches that maximum deviation.
+
+The low-level Rust HTTP client exposes the venue request fields directly.
+
+- **Place a trigger.** Call `OKXHttpClient::place_algo_order` with `ord_type` set to
+  `OKXAlgoOrderType::Trigger` and `advance_ord_type` set to `Some(OKXAdvanceOrderType::Chase)`.
+  Supply `adv_chase_params` and leave `order_px` unset.
+- **Amend a pending trigger.** Call `OKXHttpClient::amend_algo_order` and supply the new chase
+  distances in `adv_chase_params`.
+- **Find the spawned order.** After the trigger fires, REST algo-order reads and WebSocket
+  `orders-algo` updates report the spawned chase algo ID in `sub_algo_id_list`.
 
 #### Algo sizing
 
@@ -1179,6 +1279,9 @@ cryptocurrency.
 For full API details see the
 [OKX Options Trading documentation](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order).
 
+Option instruments carry `exercise_style` `EUROPEAN` and `settlement_type` `CASH`. OKX definitions have
+neither field; the values follow the [OKX options specification](https://www.okx.com/help/i-okx-options-introduction).
+
 ### Supported order types
 
 Only limit-style orders are supported. OKX does not allow market orders for options.
@@ -1248,7 +1351,7 @@ By default the adapter emits both on every `opt-summary` tick. Each emitted `Opt
 carries a `convention` field set to `GreeksConvention.BLACK_SCHOLES` or
 `GreeksConvention.PRICE_ADJUSTED`, so receivers can branch per message.
 
-To narrow the stream, pass `params["greeks_convention"]` on subscribe:
+To narrow a direct `subscribe_option_greeks` stream, pass `params["greeks_convention"]`:
 
 - Single string: `"BLACK_SCHOLES"` or `"PRICE_ADJUSTED"` (case-insensitive).
 - List of strings: `["BLACK_SCHOLES", "PRICE_ADJUSTED"]`.
@@ -1288,8 +1391,10 @@ self.subscribe_option_greeks(
 :::note
 The data engine deduplicates option-greeks subscriptions by `instrument_id`. If two actors on one node subscribe
 to the same instrument with different single conventions, only the first subscription reaches the adapter.
-The second actor gets the first actor's convention set. Workaround: either actor can subscribe without `params`
-(or with the full list) to receive both streams and filter locally on `greeks.convention`.
+To make both conventions available, omit `greeks_convention` or list both on the first subscription.
+Each actor can then filter on `greeks.convention`. [Option chains](../concepts/options.md#greeks-convention)
+validate the parameter and select one convention for the slice. A chain that opens the shared feed
+uses the client's default coverage of both conventions.
 :::
 
 ### Position Greeks
@@ -1632,14 +1737,15 @@ See the [OKX rate limit documentation](https://www.okx.com/docs-v5/en/#rest-api-
 The OKX adapter applies separate reconciliation policies to current venue state and terminal
 history:
 
-| Data                      | Unset lookback        | Explicit lookback     | OKX source                    |
-| ------------------------- | --------------------- | --------------------- | ----------------------------- |
-| Pending regular orders    | All current orders    | All current orders    | Regular pending orders        |
-| Live algo orders          | All current orders    | All current orders    | Algo pending orders           |
-| Current positions         | All current positions | All current positions | Account positions             |
-| Terminal orders and fills | 3 days                | Up to 7 days          | Order and trade history       |
-| Fill lookback <= 3 days   | Recent fills          | Recent fills          | `/api/v5/trade/fills`         |
-| Fill lookback > 3 days    | Not requested         | Extended fills        | `/api/v5/trade/fills-history` |
+| Data                          | Unset lookback        | Explicit lookback     | OKX source                    |
+| ----------------------------- | --------------------- | --------------------- | ----------------------------- |
+| Pending regular orders        | All current orders    | All current orders    | Regular pending orders        |
+| Live algo orders              | All current orders    | All current orders    | Algo pending orders           |
+| Current positions             | All current positions | All current positions | Account positions             |
+| Spot wallet balances (opt-in) | Nonzero balances      | Nonzero balances      | Account balance (`cashBal`)   |
+| Terminal orders and fills     | 3 days                | Up to 7 days          | Order and trade history       |
+| Fill lookback <= 3 days       | Recent fills          | Recent fills          | `/api/v5/trade/fills`         |
+| Fill lookback > 3 days        | Not requested         | Extended fills        | `/api/v5/trade/fills-history` |
 
 Values above 7 days are clamped to the longest complete window across the regular order history
 and spread trade history endpoints used for reconciliation. This is not a limit on all archived data
@@ -1661,7 +1767,8 @@ See [Fill reconciliation](../concepts/execution/reconciliation.md#fill-reconcili
 
 Periodic position checks treat an absent report as flat only for configured derivative instrument types.
 Spot, margin, and spread instruments do not have complete bulk position coverage, so an absent report
-does not close their cached positions. Spot-margin positions that OKX reports still reconcile normally.
+does not close their cached positions. This includes pairs with [spot position reports](#spot-position-reports).
+The adapter requests no native `MARGIN` positions.
 
 OKX reports no size for a live algo order placed with `close_fraction`, because the order closes
 the whole position when it triggers. REST order status reports use the size of the position that
@@ -1850,6 +1957,8 @@ The OKX execution client provides the following Python configuration options.
 | `use_spot_margin`                  | `False`                    | Applies `margin_mode` to spot; also enabled by `MARGIN`.                                 |
 | `margin_mode`                      | `None`                     | Margin mode (`ISOLATED` or `CROSS`).                                                     |
 | `spot_trade_quote_ccy`             | `None`                     | SPOT `tradeQuoteCcy` override. Set `"USD"` to keep USD after migrating to `Crypto-USDC`. |
+| `use_spot_position_reports`        | `False`                    | Reports net spot balances; see [Spot position reports](#spot-position-reports).          |
+| `spot_positions_quote_currency`    | `USDT`                     | Quote currency of the pairs that carry spot position reports.                            |
 | `http_timeout_secs`                | `60`                       | Timeout per REST attempt; see [HTTP retries](#http-retries).                             |
 | `max_retries`                      | `3`                        | Recoverable REST retries; see [HTTP retries](#http-retries).                             |
 | `retry_delay_initial_ms`           | `1,000`                    | Initial delay before retrying.                                                           |

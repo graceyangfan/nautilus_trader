@@ -678,11 +678,15 @@ pub fn parse_settlement_currency(info: &TardisInstrumentInfo, is_inverse: bool) 
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{identifiers::InstrumentId, instruments::Instrument};
+    use nautilus_model::{
+        enums::{ExerciseStyle, OptionKind, SettlementType},
+        identifiers::InstrumentId,
+        instruments::Instrument,
+    };
     use rstest::rstest;
 
     use super::*;
-    use crate::common::testing::load_test_json;
+    use crate::common::{enums::TardisExchange, testing::load_test_json};
 
     #[rstest]
     fn test_parse_instrument_spot() {
@@ -886,6 +890,7 @@ mod tests {
         assert_eq!(instrument.underlying().unwrap().as_str(), "BTC");
         assert_eq!(instrument.base_currency(), Some(Currency::BTC()));
         assert_eq!(instrument.quote_currency(), Currency::BTC());
+        assert_eq!(instrument.strike_currency(), Some(Currency::USD()));
         assert_eq!(instrument.settlement_currency(), Currency::BTC());
         assert!(instrument.is_inverse());
         assert_eq!(instrument.price_precision(), 4);
@@ -906,6 +911,45 @@ mod tests {
         assert_eq!(instrument.max_quantity(), None);
         assert_eq!(instrument.min_notional(), None);
         assert_eq!(instrument.max_notional(), None);
+    }
+
+    #[rstest]
+    #[case::usd_index("USD", Currency::USD())]
+    #[case::usdc_index("USDC", Currency::USDC())]
+    fn test_bybit_usdc_option_currencies(#[case] quote: &str, #[case] strike_currency: Currency) {
+        let json = load_test_json("instrument_option.json");
+        let mut info: TardisInstrumentInfo = serde_json::from_str(&json).unwrap();
+        info.exchange = TardisExchange::BybitOptions;
+        info.quote_currency = quote.into();
+        info.settlement_currency = Some("USDC".into());
+        info.inverse = Some(false);
+
+        let instruments = parse_instrument_any(&info, None, Some(UnixNanos::default()), false);
+
+        assert_eq!(instruments.len(), 1);
+        assert_eq!(instruments[0].strike_currency(), Some(strike_currency));
+        assert_eq!(instruments[0].quote_currency(), Currency::USDC());
+        assert_eq!(instruments[0].settlement_currency(), Currency::USDC());
+    }
+
+    #[rstest]
+    fn test_parse_instrument_option_sets_terms_from_exchange() {
+        let json_data = load_test_json("instrument_option.json");
+        let mut info: TardisInstrumentInfo = serde_json::from_str(&json_data).unwrap();
+        info.exchange = TardisExchange::OkexOptions;
+
+        let instrument = parse_instrument_any(&info, None, Some(UnixNanos::default()), false)
+            .first()
+            .unwrap()
+            .clone();
+
+        let InstrumentAny::CryptoOption(option) = instrument else {
+            panic!("Expected CryptoOption, was {instrument:?}");
+        };
+
+        assert_eq!(option.option_kind, OptionKind::Put);
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, Some(SettlementType::Cash));
     }
 
     #[rstest]

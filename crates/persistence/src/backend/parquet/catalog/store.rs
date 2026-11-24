@@ -39,7 +39,10 @@ use crate::{
     catalog::types::{
         CatalogDataType, catalog_data_type_from_path, parquet_catalog_data_type_path_prefixes,
     },
-    common::{paths::normalize_path_separators, storage::StorageBackend},
+    common::{
+        paths::{escape_local_file_uri, normalize_path_separators},
+        storage::StorageBackend,
+    },
 };
 
 impl ParquetDataCatalog {
@@ -81,13 +84,9 @@ impl ParquetDataCatalog {
     /// use nautilus_model::data::NautilusDataType;
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Extend a file's range backwards or forwards
     /// catalog.extend_file_name(
@@ -258,13 +257,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     /// let files = catalog.list_parquet_files("data/quotes/EURUSD")?;
     ///
     /// for file in files {
@@ -465,7 +460,9 @@ impl ParquetDataCatalog {
         })
     }
 
-    /// Helper method to reconstruct full URI for remote object store paths
+    /// Reconstructs a local filesystem path or a remote object-store URI.
+    ///
+    /// Local catalog roots retain literal `%`, `#`, and `?` in directory names.
     #[must_use]
     pub fn reconstruct_full_uri(&self, path_str: &str) -> String {
         if path_str.contains("://") {
@@ -483,7 +480,7 @@ impl ParquetDataCatalog {
         // For local paths, extract the directory from the original URI
         if self.original_uri.starts_with("file://") {
             // Extract the path from the file:// URI
-            if let Ok(url) = url::Url::parse(&self.original_uri)
+            if let Ok(url) = url::Url::parse(&escape_local_file_uri(&self.original_uri))
                 && let Ok(base_path) = url.to_file_path()
             {
                 // Use platform-appropriate path separator for display
@@ -531,7 +528,7 @@ impl ParquetDataCatalog {
         }
 
         if self.original_uri.starts_with("file://") {
-            return append_path_to_file_uri(&self.original_uri, path);
+            return append_path_to_file_uri(&escape_local_file_uri(&self.original_uri), path);
         }
 
         self.reconstruct_full_uri(path)
@@ -620,13 +617,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // Path for all quote data
     /// let quotes_path = catalog.make_path("quotes", None)?;
@@ -893,13 +886,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all data types
     /// let data_types = catalog.list_directory_stems("data")?;
@@ -973,13 +962,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all data types
     /// let data_types = catalog.list_data_types()?;
@@ -1031,13 +1016,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all backtest runs
     /// let runs = catalog.list_backtest_runs()?;
@@ -1070,13 +1051,9 @@ impl ParquetDataCatalog {
     /// ```rust,no_run
     /// use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
     ///
-    /// let mut catalog = ParquetDataCatalog::new(
-    ///     std::path::Path::new("/tmp/nautilus_data"),
-    ///     None,
-    ///     None,
-    ///     None,
-    ///     None,
-    /// );
+    /// let mut catalog = ParquetDataCatalog::builder()
+    ///     .uri("/tmp/nautilus_data")
+    ///     .build()?;
     ///
     /// // List all live runs
     /// let runs = catalog.list_live_runs()?;

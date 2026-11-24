@@ -268,6 +268,7 @@ impl LighterDataClient {
 
     async fn shutdown_tasks(&mut self) -> anyhow::Result<()> {
         self.tasks.begin_shutdown();
+
         if let Err(e) = self
             .tasks
             .finish_shutdown(Duration::from_secs(1), DISCONNECT_TIMEOUT)
@@ -865,7 +866,14 @@ fn emit_lighter_instrument_status(
     ts_event: UnixNanos,
     ts_init: UnixNanos,
 ) {
-    let action = lighter_market_status_action(status);
+    let action = match lighter_market_status_action(status) {
+        Ok(action) => action,
+        Err(e) => {
+            log::warn!("Skipping Lighter instrument status for {instrument_id}: {e}");
+            return;
+        }
+    };
+
     let is_trading = Some(matches!(action, MarketStatusAction::Trading));
     let status = InstrumentStatus::new(
         instrument_id,
@@ -884,10 +892,16 @@ fn emit_lighter_instrument_status(
     }
 }
 
-fn lighter_market_status_action(status: LighterMarketStatus) -> MarketStatusAction {
+fn lighter_market_status_action(status: LighterMarketStatus) -> anyhow::Result<MarketStatusAction> {
     match status {
-        LighterMarketStatus::Active => MarketStatusAction::Trading,
-        LighterMarketStatus::Inactive => MarketStatusAction::NotAvailableForTrading,
+        LighterMarketStatus::Active => Ok(MarketStatusAction::Trading),
+        LighterMarketStatus::Inactive => Ok(MarketStatusAction::NotAvailableForTrading),
+        LighterMarketStatus::InSettlement
+        | LighterMarketStatus::WaitingForSettlement
+        | LighterMarketStatus::Settled
+        | LighterMarketStatus::Unknown => Err(anyhow::anyhow!(
+            "Lighter market status `{status}` has no Nautilus market status action",
+        )),
     }
 }
 
@@ -1634,7 +1648,7 @@ impl DataClient for LighterDataClient {
         self.spawn_task(async move {
             match http.request_recent_trades(&instrument, limit).await {
                 Ok(mut trades) => {
-                    retain_trade_ticks_in_range(&mut trades, start_nanos, end_nanos);
+                    retain_trades_in_range(&mut trades, start_nanos, end_nanos);
 
                     let response = DataResponse::Trades(TradesResponse::new(
                         request_id,
@@ -1791,7 +1805,7 @@ impl DataClient for LighterDataClient {
     }
 }
 
-fn retain_trade_ticks_in_range(
+fn retain_trades_in_range(
     trades: &mut Vec<TradeTick>,
     start_nanos: Option<UnixNanos>,
     end_nanos: Option<UnixNanos>,
@@ -1969,7 +1983,54 @@ mod tests {
         #[case] status: LighterMarketStatus,
         #[case] expected: MarketStatusAction,
     ) {
-        assert_eq!(lighter_market_status_action(status), expected);
+        assert_eq!(lighter_market_status_action(status).unwrap(), expected);
+    }
+
+    #[rstest]
+    #[case(LighterMarketStatus::InSettlement, "in-settlement")]
+    #[case(LighterMarketStatus::WaitingForSettlement, "waiting-for-settlement")]
+    #[case(LighterMarketStatus::Settled, "settled")]
+    #[case(LighterMarketStatus::Unknown, "unknown")]
+    fn test_lighter_market_status_action_rejects_unmapped_status(
+        #[case] status: LighterMarketStatus,
+        #[case] label: &str,
+    ) {
+        let err = lighter_market_status_action(status).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("Lighter market status `{label}` has no Nautilus market status action"),
+        );
+    }
+
+    #[rstest]
+    fn test_emit_lighter_instrument_status_skips_unmapped_status() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let instrument_id = InstrumentId::from("ETH-PERP.LIGHTER");
+
+        emit_lighter_instrument_status(
+            &sender,
+            instrument_id,
+            LighterMarketStatus::Unknown,
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+        );
+        emit_lighter_instrument_status(
+            &sender,
+            instrument_id,
+            LighterMarketStatus::Inactive,
+            UnixNanos::from(3),
+            UnixNanos::from(4),
+        );
+
+        let DataEvent::Data(Data::InstrumentStatus(status)) = receiver.try_recv().unwrap() else {
+            panic!("expected instrument status");
+        };
+
+        assert_eq!(status.action, MarketStatusAction::NotAvailableForTrading);
+        assert_eq!(status.ts_event, UnixNanos::from(3));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2817,7 +2878,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_retain_trade_ticks_in_range_sorts_ascending() {
+    fn test_retain_trades_in_range_sorts_ascending() {
         let instrument_id = InstrumentId::new(Symbol::new("ETH-PERP"), *LIGHTER_VENUE);
         let tick = |ts_event, trade_id| {
             TradeTick::new(
@@ -2832,7 +2893,7 @@ mod tests {
         };
         let mut trades = vec![tick(4, "4"), tick(1, "1"), tick(3, "3"), tick(2, "2")];
 
-        retain_trade_ticks_in_range(
+        retain_trades_in_range(
             &mut trades,
             Some(UnixNanos::from(2)),
             Some(UnixNanos::from(4)),
@@ -3217,6 +3278,7 @@ mod tests {
         let instrument = match product_type {
             LighterProductType::Perp => test_perp_instrument(instrument_id, venue_symbol),
             LighterProductType::Spot => test_spot_instrument(instrument_id, venue_symbol),
+            other => panic!("unsupported product type {other}"),
         };
 
         client.instruments.rcu(|m| {

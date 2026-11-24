@@ -7,6 +7,15 @@ sequencing. The adapter supports both Lighter and its Robinhood Chain deployment
 The `nautilus-lighter` crate provides Rust data and execution clients, typed REST and WebSocket
 models, and an in-tree L2 signer using Schnorr signatures over ECgFp5.
 
+:::warning[Signing safety]
+Do not create NautilusTrader instances with Python `os.fork()` or the `multiprocessing` `fork` start
+method, including when it is the default. Start each instance in a fresh interpreter, for example with
+the `spawn` start method. A forked child inherits runtime state that is unsafe to reuse.
+
+Do not modify the adapter's signing path, including generation of the secret per-signature nonce.
+Reusing or predicting that nonce can expose your API private key and put your funds at risk.
+:::
+
 For L2 signing benchmarks and the official Go SDK comparison, see
 [`crates/adapters/lighter/benches/BENCHMARKS.md`](../../crates/adapters/lighter/benches/BENCHMARKS.md).
 Compare benchmark deltas only on the same machine; absolute timings vary.
@@ -86,7 +95,7 @@ Capability matrices describe adapter support. *Not supported by Lighter* identif
 Lighter provides a [binary options API](https://apidocs.lighter.xyz/docs/binary-options-trading-and-fees).
 The adapter does not discover or map binary-options instruments; its binary-options trading and
 settlement support remain unverified. Shared transaction formats and 64-bit market IDs do not
-establish support.
+establish support. The adapter also skips unfamiliar market types in venue metadata.
 
 ## Limitations
 
@@ -327,7 +336,8 @@ Nautilus bars. Later valid rows still load.
 ### Instrument status and trades
 
 Instrument status subscriptions replay cached `orderBookDetails` status or fetch a REST snapshot.
-Lighter exposes no WebSocket status-change stream.
+Lighter exposes no WebSocket status-change stream. A venue status other than `active` or `inactive`
+produces no `InstrumentStatus`; the adapter logs a warning.
 
 Trade subscriptions use the public WebSocket stream. History uses public `/api/v1/recentTrades` without
 credentials. The adapter filters at most 100 trades to the requested time range without pagination.
@@ -670,9 +680,8 @@ Use `post_only` on limit-style orders. The adapter does not synthesize maker-onl
 The adapter maps Lighter's `canceled-post-only` status to `OrderCanceled` after acceptance or fills,
 otherwise to `OrderRejected` with `due_post_only=true`.
 
-Lighter Mainnet testing confirms `reduce_only=true` closes perpetual positions. Invalid reduce-only opens can
-be dropped without a venue order report. `ResolveLocally` reconciles them as `INFLIGHT_TIMEOUT` without a venue
-rejection reason; the default `RetainUnresolved` leaves them `SUBMITTED`.
+Lighter Mainnet testing confirms `reduce_only=true` closes perpetual positions. Lighter can drop invalid
+reduce-only opens without an order report. See [Outcome recovery](#outcome-recovery).
 
 ### Advanced order features
 
@@ -907,6 +916,22 @@ Order updates and transaction lookups resolve create and cancel outcomes. REST r
 modifications, performs up to three lookups at two-second intervals while the pending action remains current.
 It validates transaction hash, type, account, API key, and original submission nonce.
 
+The adapter [retains unresolved submissions](../concepts/execution/reconciliation.md#submission-recovery)
+in `SUBMITTED` after recovery ends, even under `ResolveLocally`. If they are still unresolved at the
+[shutdown boundary](../concepts/live.md#submission-recovery-at-shutdown), `LiveNode` stops and returns
+an error listing their client order IDs.
+
+After an execution WebSocket reconnect, the adapter looks up `CreateOrder` transactions that received
+no `sendTx` response by their signed hashes. A confirmed failure emits `OrderRejected`. If an executed
+transaction's receipt identifies the order, the adapter emits `OrderAccepted` with the venue order ID.
+For post-only creates, the receipt supplies the venue order ID and the usual order updates determine
+acceptance. Grouped creates, subsequent order status, and fills recover through the usual execution paths.
+
+While the WebSocket stays connected, `query_order` checks the signed transaction hash of an unanswered
+market or IOC limit order without a venue order ID. It uses the receipt to find the exact terminal
+order and recover its outcome. If the terminal row or a fully filled order's trade history is still
+incomplete, the order stays in `SUBMITTED` for a later query.
+
 Resolved or superseded cancels stop their probes, including requests waiting for REST quota.
 When a cancel transaction executes, recovery retries missing or nonterminal order status within the same three lookups.
 
@@ -1010,6 +1035,12 @@ Create, cancel, modify, grouped orders, and leverage updates include market IDs 
 - **`trades` filters**: the raw `LighterTradesQuery` also accepts `integrator_account_index` and
   `order_index_str` (Lighter Core, per [API update 184](https://t.me/lighter_api_updates/184)). The venue
   gives `order_index_str` precedence over `order_index`; use it for indexes above `i64::MAX`.
+- **Unmapped orders**: orders whose venue type, status, or time in force has no Nautilus equivalent
+  produce no order status report; the adapter logs the failure. This includes literal `Unknown`
+  time in force and unrecognized values.
+- **Report collection**: WebSocket and REST processing continue with other orders. Bulk REST order
+  report generation fails as incomplete; mass status retains the collected reports.
+- **Fill reports**: order classification does not affect fill report mapping.
 
 Authenticated inactive-order and fill pagination rejects repeated cursors and stops after 1,000 pages.
 Fill reconciliation is repeatable across calls and suppresses fills already emitted by WebSocket.
@@ -1070,6 +1101,9 @@ The adapter emits merged `account_all_assets` and `user_stats` state only after 
 It is available through `NautilusWsMessage::Raw` only without an execution context; trading nodes do
 not expose it in typed account or position reports. Frames are processed in receive order without
 timestamp filtering or deduplication, and report timestamps remain unchanged.
+
+`NautilusWsMessage::Raw` carries each frame as received, including its `subscribed/` or `update/`
+type and fields the adapter does not model.
 
 Construction allows missing credentials, but `connect()` requires `private_key`, `account_index`, and
 `api_key_index`. Private streams and nonce refresh are mandatory.

@@ -39,17 +39,23 @@ use nautilus_common::{
     component::Component,
     enums::Environment,
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
-    live::{LiveClock, dst, runner::get_exec_event_sender},
+    live::{
+        LiveClock, dst,
+        runner::{get_data_event_sender, get_exec_event_sender},
+    },
     logging::{logger::LoggerConfig, logging_sync_to_disk, writer::FileWriterConfig},
     messages::{
-        ExecutionEvent,
+        DataEvent, ExecutionEvent,
         execution::{
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
             GeneratePositionStatusReports, QueryOrder, TradingCommand,
         },
         system::{QueueStateChanged, ShutdownSystem},
     },
-    msgbus::{self, MessagingSwitchboard, ShareableMessageHandler, switchboard},
+    msgbus::{
+        self, BusMessage, MessageBusExternalIngress, MessagingSwitchboard, ShareableMessageHandler,
+        switchboard,
+    },
     nautilus_actor,
     runner::{TimeEventMessage, TimeEventSender, get_time_event_sender},
     testing::{wait_until, wait_until_async},
@@ -64,13 +70,19 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
-    events::OrderEventAny,
+    enums::{
+        AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
+    },
+    events::{OrderEventAny, account::state::AccountState},
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId,
         StrategyId, TradeId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
+    instruments::{
+        Instrument, InstrumentAny,
+        stubs::{crypto_perpetual_ethusdt, currency_pair_btcusdt},
+    },
     orders::{
         Order, OrderAny, OrderTestBuilder,
         stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
@@ -92,6 +104,11 @@ use proptest::{
 use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+
+mod dispatch;
+mod external_msgbus;
+mod lifecycle;
+mod routing;
 
 #[derive(Debug)]
 struct TestActor {
@@ -259,78 +276,6 @@ nautilus_execution_algorithm!(TestExecutionAlgorithm, {
     }
 });
 
-#[rstest]
-fn test_handle_initial_state() {
-    let handle = LiveNodeHandle::new();
-
-    assert_eq!(handle.state(), NodeState::Idle);
-    assert!(!handle.should_stop());
-    assert!(!handle.is_running());
-}
-
-#[rstest]
-fn test_handle_stop_sets_flag() {
-    let handle = LiveNodeHandle::new();
-
-    handle.stop();
-
-    assert!(handle.should_stop());
-}
-
-#[rstest]
-fn test_handle_clone_shares_state() {
-    let handle1 = LiveNodeHandle::new();
-    let handle2 = handle1.clone();
-
-    handle1.stop();
-
-    assert!(handle2.should_stop());
-}
-
-#[rstest]
-fn test_node_state_values() {
-    assert_eq!(NodeState::Idle.as_u8(), 0);
-    assert_eq!(NodeState::Starting.as_u8(), 1);
-    assert_eq!(NodeState::Running.as_u8(), 2);
-    assert_eq!(NodeState::ShuttingDown.as_u8(), 3);
-    assert_eq!(NodeState::Stopped.as_u8(), 4);
-}
-
-#[rstest]
-fn test_node_state_is_running() {
-    assert!(!NodeState::Idle.is_running());
-    assert!(!NodeState::Starting.is_running());
-    assert!(NodeState::Running.is_running());
-    assert!(!NodeState::ShuttingDown.is_running());
-    assert!(!NodeState::Stopped.is_running());
-}
-
-#[rstest]
-fn test_builder_rejects_backtest_environment() {
-    let result = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Backtest);
-
-    assert!(result.is_err());
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("Backtest"),
-        "Expected Backtest error, was: {err}"
-    );
-}
-
-#[rstest]
-fn test_builder_accepts_sandbox() {
-    let result = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox);
-
-    assert!(result.is_ok());
-}
-
-#[rstest]
-fn test_builder_accepts_live() {
-    let result = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live);
-
-    assert!(result.is_ok());
-}
-
 // -- LiveNode construction tests (require process isolation via nextest) --------------------------
 // These tests initialize global logging state and require isolated processes.
 // Run with: cargo nextest run -p nautilus-live --test integration node::
@@ -349,6 +294,26 @@ pub(crate) mod serial_tests {
     mod reconciliation_bench;
 
     mod report_acceptance;
+    mod startup;
+
+    #[derive(Default)]
+    struct FailingIngress {
+        closed: bool,
+    }
+
+    impl MessageBusExternalIngress for FailingIngress {
+        fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        fn take_receiver(&mut self) -> anyhow::Result<tokio::sync::mpsc::Receiver<BusMessage>> {
+            anyhow::bail!("external ingress receiver unavailable")
+        }
+
+        fn close(&mut self) {
+            self.closed = true;
+        }
+    }
 
     #[derive(Clone, Debug, Default)]
     struct FailingDisconnectDataClientState {
@@ -365,6 +330,7 @@ pub(crate) mod serial_tests {
     #[derive(Clone, Copy, Debug)]
     enum LifecycleClientBehavior {
         Connects,
+        ConnectFails(&'static str),
         ConnectPending,
         ReadinessPending,
         ConnectDelayedReadinessPending,
@@ -379,6 +345,7 @@ pub(crate) mod serial_tests {
     struct LifecycleDataClient {
         state: LifecycleClientState,
         behavior: LifecycleClientBehavior,
+        stop_on_connect: Option<LiveNodeHandle>,
     }
 
     struct LifecycleExecutionClient {
@@ -489,6 +456,7 @@ pub(crate) mod serial_tests {
             Ok(Box::new(LifecycleDataClient {
                 state: self.state.clone(),
                 behavior: self.behavior,
+                stop_on_connect: None,
             }))
         }
 
@@ -605,6 +573,7 @@ pub(crate) mod serial_tests {
             self.state.connect_attempted.store(true, Ordering::Relaxed);
 
             match self.behavior {
+                LifecycleClientBehavior::ConnectFails(error) => anyhow::bail!("{error}"),
                 LifecycleClientBehavior::ConnectPending => {
                     std::future::pending::<anyhow::Result<()>>().await
                 }
@@ -617,6 +586,11 @@ pub(crate) mod serial_tests {
                 | LifecycleClientBehavior::DisconnectPending
                 | LifecycleClientBehavior::DisconnectKeepsConnected => {
                     self.state.connected.store(true, Ordering::Relaxed);
+
+                    if let Some(handle) = &self.stop_on_connect {
+                        handle.stop();
+                    }
+
                     Ok(())
                 }
             }
@@ -737,6 +711,7 @@ pub(crate) mod serial_tests {
             self.state.connect_attempted.store(true, Ordering::Relaxed);
 
             match self.behavior {
+                LifecycleClientBehavior::ConnectFails(error) => anyhow::bail!("{error}"),
                 LifecycleClientBehavior::ConnectPending => {
                     std::future::pending::<anyhow::Result<()>>().await
                 }
@@ -1235,7 +1210,6 @@ pub(crate) mod serial_tests {
             cmd: GenerateFillReports,
         ) -> anyhow::Result<Vec<FillReport>> {
             let request_count = self.state.fill_report_count.fetch_add(1, Ordering::Relaxed) + 1;
-
             if request_count == 1
                 && let Some(release) = &self.fill_report_release
             {
@@ -1243,7 +1217,6 @@ pub(crate) mod serial_tests {
             }
 
             let mut responses = self.fill_report_responses.lock();
-
             let mut reports = if responses.len() > 1 {
                 responses.pop_front().unwrap()
             } else {
@@ -1255,7 +1228,6 @@ pub(crate) mod serial_tests {
             // test asserting fill application must respond inside the window.
             if self.fill_reports_at_window_end {
                 let window_end = cmd.end.unwrap_or(cmd.ts_init);
-
                 for report in &mut reports {
                     report.ts_event = window_end;
                     report.ts_init = window_end;
@@ -1322,7 +1294,6 @@ pub(crate) mod serial_tests {
 
                     *state.report_thread.lock() = Some(std::thread::current().id());
                     Self::run_report_cpu(&state, request_count);
-
                     if order_reports_complete {
                         state
                             .report_response_returned
@@ -1678,7 +1649,6 @@ pub(crate) mod serial_tests {
 
     fn apply_reconciliation_events(node: &mut LiveNode, events: &[OrderEventAny]) {
         let exec_engine = node.kernel().exec_engine().clone();
-
         for event in events {
             exec_engine.borrow_mut().process(event);
             if let OrderEventAny::Filled(fill) = event {
@@ -1894,21 +1864,6 @@ pub(crate) mod serial_tests {
 
         assert_eq!(handle.state(), NodeState::Idle);
         assert!(!handle.should_stop());
-    }
-
-    #[rstest]
-    fn test_live_node_config_with_disabled_reconciliation() {
-        let config = LiveNodeConfig {
-            exec_engine: LiveExecutionEngineConfig {
-                reconciliation: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
-
-        assert_eq!(node.state(), NodeState::Idle);
     }
 
     #[rstest]
@@ -2762,6 +2717,7 @@ pub(crate) mod serial_tests {
                 ts,
                 None, // correlation_id
             );
+
             msgbus::publish_any(
                 MessagingSwitchboard::shutdown_system_topic(),
                 command.as_any(),
@@ -2790,7 +2746,6 @@ pub(crate) mod serial_tests {
         let mut node = LiveNode::build("TestNode".to_string(), Some(config)).unwrap();
         let handle = node.handle();
         let state_handle = handle.clone();
-
         let log_thread = std::thread::spawn(move || {
             wait_until(|| state_handle.is_running(), Duration::from_secs(5));
             log::error!("LiveNode shutdown-on-error smoke test");
@@ -3309,6 +3264,213 @@ pub(crate) mod serial_tests {
 
     #[rstest]
     #[tokio::test]
+    async fn test_start_registers_account_while_execution_client_connects() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            timeout_connection: Duration::from_millis(250),
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectAccountStartup",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let account_id = AccountId::from("STARTUP-MASS-STATUS-001");
+
+        let account = AccountState::new(
+            account_id,
+            AccountType::Margin,
+            Vec::new(),
+            Vec::new(),
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(Currency::USDT()),
+        );
+
+        *state.connect_account.lock() = Some(account.clone());
+
+        node.start().await.unwrap();
+
+        assert_eq!(node.state(), NodeState::Running);
+        assert_eq!(
+            node.kernel()
+                .cache()
+                .borrow()
+                .account(&account_id)
+                .and_then(|account| account.last_event()),
+            Some(account),
+        );
+        assert!(state.mass_status_requested.load(Ordering::Relaxed));
+
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_reconciles_order_for_instrument_sent_during_exec_connect() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectInstrumentStartup",
+            config,
+            StartupMassStatusBehavior::Available,
+        );
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        let client_id = ClientId::from(StartupMassStatusExecutionClient::CLIENT_ID);
+        let account_id = AccountId::from("STARTUP-MASS-STATUS-001");
+        let client_order_id = ClientOrderId::from("O-EXEC-CONNECT");
+        let venue_order_id = VenueOrderId::from("V-EXEC-CONNECT");
+        let report = test_order_report(
+            account_id,
+            client_order_id,
+            venue_order_id,
+            OrderStatus::Accepted,
+        );
+
+        let mut mass_status = ExecutionMassStatus::new(
+            client_id,
+            account_id,
+            instrument_id.venue,
+            UnixNanos::default(),
+            None,
+        );
+
+        mass_status.add_order_reports(vec![report]);
+        *state.mass_status.lock() = Some(mass_status);
+        *state.connect_instrument.lock() = Some(instrument.clone());
+
+        node.start().await.unwrap();
+
+        {
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            assert_eq!(cache.instrument(&instrument_id), Some(&instrument));
+            assert_eq!(
+                cache.order(&client_order_id).map(|order| order.status()),
+                Some(OrderStatus::Accepted)
+            );
+            assert_eq!(
+                *state.registered_external_orders.lock(),
+                vec![client_order_id]
+            );
+        }
+
+        node.stop().await.unwrap();
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_stop_request_during_exec_connect_flush_skips_reconciliation() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectFlushStop",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let handle = node.handle();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let topic = switchboard::get_instrument_topic(instrument.id());
+
+        let handler = msgbus::TypedHandler::from({
+            let handle = handle.clone();
+            move |_: &InstrumentAny| handle.stop()
+        });
+
+        msgbus::subscribe_instruments(topic.into(), handler, None);
+        *state.connect_instrument.lock() = Some(instrument);
+
+        node.start().await.unwrap();
+
+        assert!(!state.mass_status_requested.load(Ordering::Relaxed));
+        assert_eq!(handle.state(), NodeState::Stopped);
+        assert!(!state.connected.load(Ordering::Relaxed));
+
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_start_leaves_data_sent_during_exec_connect_flush_queued() {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            delay_post_stop: Duration::ZERO,
+            timeout_disconnection: Duration::from_millis(50),
+            ..Default::default()
+        };
+
+        let (mut node, state) = live_node_with_startup_mass_status_client(
+            "ExecConnectFlushBound",
+            config,
+            StartupMassStatusBehavior::Unavailable,
+        );
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        let follow_up = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let follow_up_id = follow_up.id();
+        let topic = switchboard::get_instrument_topic(instrument_id);
+
+        let handler = msgbus::TypedHandler::from({
+            let follow_up = follow_up.clone();
+            move |_: &InstrumentAny| {
+                let event = DataEvent::Data(follow_up.clone().into());
+                get_data_event_sender().send(event).unwrap();
+            }
+        });
+
+        msgbus::subscribe_instruments(topic.into(), handler, None);
+        *state.connect_instrument.lock() = Some(instrument.clone());
+
+        node.start().await.unwrap();
+
+        {
+            let cache = node.kernel().cache();
+            let cache = cache.borrow();
+            assert_eq!(cache.instrument(&instrument_id), Some(&instrument));
+            assert_eq!(cache.instrument(&follow_up_id), None);
+        }
+
+        node.stop().await.unwrap();
+
+        assert_eq!(
+            node.kernel().cache().borrow().instrument(&follow_up_id),
+            Some(&follow_up)
+        );
+
+        node.dispose();
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_startup_mass_status_registers_external_order_with_source_client() {
         let config = LiveNodeConfig {
             exec_engine: LiveExecutionEngineConfig {
@@ -3344,6 +3506,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![report]);
         *source_state.mass_status.lock() = Some(mass_status);
 
@@ -3431,6 +3594,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![test_order_report(
             AccountId::from(reported_account_id),
             client_order_id,
@@ -3500,6 +3664,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![test_order_report(
             source_account_id,
             client_order_id,
@@ -3526,6 +3691,7 @@ pub(crate) mod serial_tests {
             .expect("untrusted cached order origin should warn, not abort startup");
 
         assert!(state.registered_external_orders.lock().is_empty());
+
         {
             let cache = node.kernel().cache();
             let cache = cache.borrow();
@@ -3560,6 +3726,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![test_order_report(
             source_account_id,
             client_order_id,
@@ -3577,7 +3744,6 @@ pub(crate) mod serial_tests {
         add_accepted_test_order(&node, client_order_id, venue_order_id, source_client_id);
 
         let exec_engine = node.kernel().exec_engine().clone();
-
         let handler = ShareableMessageHandler::from_typed(move |_report: &OrderStatusReport| {
             exec_engine
                 .borrow_mut()
@@ -3911,6 +4077,96 @@ pub(crate) mod serial_tests {
     }
 
     #[rstest]
+    #[case::start(false)]
+    #[case::run(true)]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_startup_reconciliation_shares_deadline_across_clients(#[case] run: bool) {
+        let config = LiveNodeConfig {
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                ..Default::default()
+            },
+            timeout_reconciliation: Duration::from_millis(100),
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let mut builder = LiveNodeBuilder::from_config(config).unwrap();
+
+        let states = [("ALPHA", "ALPHA-001"), ("BETA", "BETA-001")].map(|(venue, account_id)| {
+            let state = StartupMassStatusClientState {
+                mass_status_delay: Duration::from_millis(60),
+                ..Default::default()
+            };
+
+            (Venue::from(venue), AccountId::from(account_id), state)
+        });
+
+        for (venue, account_id, state) in &states {
+            let factory = StartupMassStatusExecutionClientFactory::new(
+                state.clone(),
+                StartupMassStatusBehavior::Unavailable,
+            )
+            .with_identity(ClientId::from(venue.as_str()), *account_id, *venue);
+
+            builder = builder
+                .add_exec_client(
+                    Some(venue.to_string()),
+                    Box::new(factory),
+                    Box::new(StartupMassStatusExecutionClientConfig),
+                )
+                .unwrap();
+        }
+
+        let mut node = builder.build().unwrap();
+        let [_, last_client]: [ClientId; 2] = node
+            .kernel()
+            .exec_engine
+            .borrow()
+            .client_ids()
+            .try_into()
+            .unwrap();
+
+        let quantity_on_start = Rc::new(Cell::new(None));
+        node.add_strategy(PositionStartupStrategy {
+            core: StrategyCore::new(StrategyConfig::default()),
+            handle: node.handle(),
+            quantity_on_start: quantity_on_start.clone(),
+        })
+        .unwrap();
+
+        let error = dst::time::timeout(Duration::from_secs(1), async {
+            if run {
+                node.run().await
+            } else {
+                node.start().await
+            }
+        })
+        .await
+        .expect("startup should finish within the test timeout")
+        .expect_err("both requests must share the startup reconciliation deadline");
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Startup reconciliation timeout reached while requesting mass status from {last_client}"
+            )
+        );
+        assert_eq!(quantity_on_start.get(), None);
+        assert_eq!(node.state(), NodeState::Stopped);
+
+        for (_, _, state) in states {
+            assert!(state.mass_status_requested.load(Ordering::Relaxed));
+            assert!(state.disconnect_attempted.load(Ordering::Relaxed));
+            assert!(!state.connected.load(Ordering::Relaxed));
+        }
+    }
+
+    #[rstest]
     #[tokio::test(flavor = "current_thread")]
     async fn test_maintenance_dispatcher_audits_stale_own_book_orders() {
         let config = LiveNodeConfig {
@@ -3938,6 +4194,7 @@ pub(crate) mod serial_tests {
 
         let driver = async {
             wait_until_async(|| async { handle.is_running() }, Duration::from_secs(2)).await;
+
             {
                 let mut cache = cache.borrow_mut();
                 cache.add_instrument(instrument).unwrap();
@@ -5935,7 +6192,6 @@ pub(crate) mod serial_tests {
         };
 
         let mut config = reconciliation_node_config(1);
-
         if timeout_retry {
             config.timeout_reconciliation = Duration::from_millis(100);
         }
@@ -6087,6 +6343,7 @@ pub(crate) mod serial_tests {
             UnixNanos::default(),
             None,
         );
+
         mass_status.add_order_reports(vec![report]);
         mass_status.add_fill_reports(vec![fill]);
         *state.mass_status.lock() = Some(mass_status);
@@ -6157,8 +6414,8 @@ pub(crate) mod serial_tests {
 
         #[rstest]
         fn prop_terminal_fill_histories_match_unique_trade_ledger(
-            canonical in proptest::collection::vec((90u16..=110, 1u8..=5), 1..=3),
-            delivery in proptest::collection::vec(0u8..=11, 1..=10),
+            canonical in proptest::collection::vec((90_u16..=110, 1_u8..=5), 1..=3),
+            delivery in proptest::collection::vec(0_u8..=11, 1..=10),
             expired in any::<bool>(),
         ) {
             let client_order_id = ClientOrderId::from("O-PROP-TERMINAL");
@@ -6318,7 +6575,6 @@ pub(crate) mod serial_tests {
         let mut order_reports = Vec::with_capacity(ORDER_COUNT);
         let mut fill_reports = Vec::with_capacity(ORDER_COUNT);
         let mut order_ids = Vec::with_capacity(ORDER_COUNT);
-
         for index in 0..ORDER_COUNT {
             let client_order_id = ClientOrderId::from(format!("O-STRESS-{index:02}").as_str());
             let venue_order_id = VenueOrderId::from(format!("V-STRESS-{index:02}").as_str());
@@ -6394,7 +6650,6 @@ pub(crate) mod serial_tests {
             .await;
             let sender = get_exec_event_sender();
             let mut sample = SEED;
-
             for index in 0..EXEC_BACKLOG {
                 sample ^= sample << 13;
                 sample ^= sample >> 7;
