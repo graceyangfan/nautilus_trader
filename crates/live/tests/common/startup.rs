@@ -35,7 +35,10 @@ use nautilus_common::{
         runner::{get_data_event_sender, get_exec_event_sender},
     },
     messages::{DataEvent, ExecutionEvent, execution::CancelOrder},
-    msgbus::{self, MessagingSwitchboard},
+    msgbus::{
+        self, InstrumentSubscription, MessagingSwitchboard, TypedHandler,
+        switchboard::get_instruments_pattern,
+    },
     nautilus_actor,
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
@@ -74,10 +77,12 @@ pub(crate) struct StartupMassStatusClientState {
     pub(crate) connected: Arc<AtomicBool>,
     pub(crate) bulk_position_coverage_unavailable: Arc<AtomicBool>,
     pub(crate) disconnect_attempted: Arc<AtomicBool>,
+    pub(crate) stops: Arc<AtomicUsize>,
     pub(crate) factory_trader_id: Arc<Mutex<Option<TraderId>>>,
     pub(crate) factory_clock_id: Arc<Mutex<Option<usize>>>,
     pub(crate) mass_status_requested: Arc<AtomicBool>,
     pub(crate) mass_status_delay: Duration,
+    pub(crate) mass_status_gate: Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     pub(crate) connect_account: Arc<Mutex<Option<AccountState>>>,
     pub(crate) connect_instrument: Arc<Mutex<Option<InstrumentAny>>>,
     pub(crate) recovered_instrument: Arc<Mutex<Option<InstrumentAny>>>,
@@ -92,7 +97,6 @@ pub(crate) struct StartupMassStatusClientState {
 pub(crate) enum StartupMassStatusBehavior {
     Available,
     Unavailable,
-    #[allow(dead_code, reason = "only the spec target constructs request errors")]
     Error,
     Pending,
 }
@@ -106,6 +110,7 @@ pub(crate) struct StartupMassStatusExecutionClient {
     oms_type: OmsType,
     handles_all_order_venues: bool,
     cache: CacheView,
+    instrument_subscription: Option<InstrumentSubscription>,
 }
 
 #[derive(Debug)]
@@ -165,7 +170,6 @@ impl StartupMassStatusExecutionClientFactory {
         self
     }
 
-    #[allow(dead_code, reason = "only the spec target selects NETTING accounting")]
     pub(crate) fn with_oms_type(mut self, oms_type: OmsType) -> Self {
         self.oms_type = oms_type;
         self
@@ -192,6 +196,7 @@ impl ExecutionClientFactory for StartupMassStatusExecutionClientFactory {
             oms_type: self.oms_type,
             handles_all_order_venues: self.handles_all_order_venues,
             cache,
+            instrument_subscription: None,
         }))
     }
 
@@ -253,10 +258,21 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        let state = self.state.clone();
+        let handler = TypedHandler::from(move |_: &InstrumentAny| {
+            state.instrument_updates.fetch_add(1, Ordering::Relaxed);
+        });
+
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue),
+            handler,
+        ));
         Ok(())
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+        self.state.stops.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -308,6 +324,11 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
             .mass_status_requested
             .store(true, Ordering::Relaxed);
 
+        let gate = self.state.mass_status_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.await?;
+        }
+
         if !self.state.mass_status_delay.is_zero() {
             time::sleep(self.state.mass_status_delay).await;
         }
@@ -326,12 +347,6 @@ impl ExecutionClient for StartupMassStatusExecutionClient {
                 std::future::pending::<anyhow::Result<Option<ExecutionMassStatus>>>().await
             }
         }
-    }
-
-    fn on_instrument(&mut self, _instrument: InstrumentAny) {
-        self.state
-            .instrument_updates
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     fn register_external_order(

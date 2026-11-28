@@ -375,7 +375,7 @@ mod serial_tests {
             .unwrap();
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn test_live_node_reports_postgres_connection_refused() {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
@@ -392,6 +392,7 @@ mod serial_tests {
             .build()
             .unwrap();
 
+        // The paused clock advances through SQLx's connection retries and pool timeout
         let error = tokio::time::timeout(Duration::from_secs(40), node.run())
             .await
             .expect("PostgreSQL connection refusal exceeded the startup deadline")
@@ -1593,8 +1594,9 @@ mod serial_tests {
 
     #[rstest]
     #[case("underlying_instrument_id")]
-    #[case("exercise_style")]
     #[case("strike_currency")]
+    #[case("premium_style")]
+    #[case("exercise_style")]
     #[case("settlement_type")]
     #[case("tick_scheme")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1953,13 +1955,18 @@ mod serial_tests {
             _ => unreachable!("option fixtures only"),
         };
 
-        for (known, style, settlement) in [
-            (true, Some("AMERICAN"), Some("CASH")),
-            (true, Some("EUROPEAN"), Some("PHYSICAL")),
-            (false, Some("BERMUDAN"), Some("CASH")),
-            (true, Some("EUROPEAN"), None),
-            (true, None, Some("PHYSICAL")),
-            (false, None, None),
+        for (known, style, settlement, premium) in [
+            (true, Some("AMERICAN"), Some("CASH"), Some("UPFRONT")),
+            (
+                true,
+                Some("EUROPEAN"),
+                Some("PHYSICAL"),
+                Some("FUTURES_STYLE"),
+            ),
+            (false, Some("BERMUDAN"), Some("CASH"), None),
+            (true, Some("EUROPEAN"), None, Some("FUTURES_STYLE")),
+            (true, None, Some("PHYSICAL"), Some("UPFRONT")),
+            (false, None, None, None),
         ] {
             let mut encoded = serde_json::to_value(&instrument).unwrap();
             let fields = encoded
@@ -1972,6 +1979,7 @@ mod serial_tests {
             fields["settlement_currency"] = serde_json::json!(if known { "EUR" } else { "JPY" });
             fields["underlying_instrument_id"] =
                 serde_json::to_value(known.then_some(underlying_id)).unwrap();
+            fields["premium_style"] = serde_json::to_value(premium).unwrap();
             fields["exercise_style"] = serde_json::to_value(style).unwrap();
             fields["settlement_type"] = serde_json::to_value(settlement).unwrap();
             let expected: InstrumentAny = serde_json::from_value(encoded.clone()).unwrap();
@@ -2002,17 +2010,23 @@ mod serial_tests {
 
             let loaded = database.load_instrument(&id).await.unwrap().unwrap();
             let all = database.load_instruments().await.unwrap();
-            let stored: (Option<String>, Option<String>) =
-                sqlx::query_as("SELECT option_kind, exercise_style FROM instrument WHERE id = $1")
-                    .bind(id.to_string())
-                    .fetch_one(&database.pool)
-                    .await
-                    .unwrap();
+            let stored: (Option<String>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT option_kind, premium_style, exercise_style, settlement_type FROM instrument WHERE id = $1",
+            )
+            .bind(id.to_string())
+            .fetch_one(&database.pool)
+            .await
+            .unwrap();
             assert_entirely_equal(&loaded, &expected);
             assert_entirely_equal(&all[&id], &expected);
             assert_eq!(
                 stored,
-                (Some(option_kind.to_string()), style.map(str::to_string))
+                (
+                    Some(option_kind.to_string()),
+                    premium.map(str::to_string),
+                    style.map(str::to_string),
+                    settlement.map(str::to_string)
+                )
             );
         }
 
@@ -6055,6 +6069,44 @@ mod serial_tests {
         reset_test_database(&pg_cache_a).await;
         pg_cache_a.close().unwrap();
         pg_cache_b.close().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_flush_clears_queued_entry_and_keeps_other_trader() {
+        let trader_id = TraderId::from(format!("flush-{}", UUID4::new()));
+        let other_trader = TraderId::from(format!("flush-{}", UUID4::new()));
+        let mut writer = get_test_pg_cache_database_for_trader(trader_id)
+            .await
+            .unwrap();
+        let mut other = get_test_pg_cache_database_for_trader(other_trader)
+            .await
+            .unwrap();
+        let key = "flush-order";
+        let pending_value = Bytes::from(trader_id.to_string());
+        let other_value = Bytes::from(other_trader.to_string());
+
+        other.add(key.to_string(), other_value.clone()).unwrap();
+        wait_until_async(
+            || async { other.load().unwrap().get(key) == Some(&other_value) },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        writer.pool.close().await;
+        writer.add(key.to_string(), pending_value.clone()).unwrap();
+        writer.flush().unwrap();
+        writer.close().unwrap();
+        let pending_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM general WHERE value = $1")
+            .bind(pending_value.as_ref())
+            .fetch_one(&other.pool)
+            .await
+            .unwrap();
+        let other_rows = other.load().unwrap();
+        other.flush().unwrap();
+        other.close().unwrap();
+
+        assert_eq!(pending_rows, 0);
+        assert_eq!(other_rows.get(key), Some(&other_value));
     }
 
     #[tokio::test(flavor = "multi_thread")]
