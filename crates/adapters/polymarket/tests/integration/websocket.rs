@@ -310,18 +310,21 @@ async fn test_market_client_connects_and_disconnects() {
 }
 
 #[rstest]
-#[tokio::test(start_paused = true)]
-async fn test_market_heartbeat_uses_control_frames_before_initial_subscription() {
+#[case::tungstenite(TransportBackend::Tungstenite)]
+#[case::sockudo(TransportBackend::Sockudo)]
+#[tokio::test]
+async fn test_market_heartbeat_uses_control_frames_before_initial_subscription(
+    #[case] backend: TransportBackend,
+) {
     let state = Arc::new(TestServerState::default());
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws/market");
-    let mut client =
-        PolymarketWebSocketClient::new_market(Some(ws_url), false, TransportBackend::default());
+    let mut client = PolymarketWebSocketClient::new_market(Some(ws_url), false, backend);
 
     client.connect().await.expect("connect failed");
     wait_until_active(&client, 2.0).await;
 
-    tokio::time::advance(Duration::from_secs(10)).await;
+    // Transport tasks can run on a separate runtime; observe their real heartbeat clock.
     wait_until_async(
         || {
             let state = state.clone();
@@ -330,15 +333,13 @@ async fn test_market_heartbeat_uses_control_frames_before_initial_subscription()
                     || !state.received_market_texts.lock().await.is_empty()
             }
         },
-        Duration::from_secs(1),
+        Duration::from_secs(12),
     )
     .await;
 
     assert_eq!(state.ping_count.load(Ordering::Relaxed), 1);
     assert!(state.received_market_texts.lock().await.is_empty());
 
-    // The handler runs on the global live runtime, so use real time for its shutdown deadlines
-    tokio::time::resume();
     client.disconnect().await.expect("disconnect failed");
 }
 

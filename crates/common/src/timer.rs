@@ -61,7 +61,7 @@ pub trait TimerSchedule: Debug + Send + Sync {
 }
 
 /// The spacing or deadline source for consecutive events of a recurring timer.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub enum TimerInterval {
     /// A fixed interval in nanoseconds.
     Fixed(NonZeroU64),
@@ -615,8 +615,8 @@ mod tests {
     };
     #[cfg(feature = "python")]
     use crate::logging::{
-        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging,
-        take_shutdown_on_error_trigger,
+        arm_shutdown_on_error, disarm_shutdown_on_error, init_logging, logger::LoggerConfig,
+        take_shutdown_on_error_trigger, writer::FileWriterConfig,
     };
     use crate::{
         calendar::CalendarSchedule,
@@ -978,8 +978,8 @@ mod tests {
         let _guard = init_logging(
             "TRADER-001".into(),
             UUID4::new(),
-            Default::default(),
-            Default::default(),
+            LoggerConfig::default(),
+            FileWriterConfig::default(),
         )
         .unwrap();
         Python::attach(|py| {

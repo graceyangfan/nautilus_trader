@@ -69,18 +69,28 @@ use crate::{
 const GAMMA_MARKETS_KEYSET_PAGE_LIMIT: u32 = 100;
 const GAMMA_EVENTS_KEYSET_PAGE_LIMIT: u32 = 500;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GammaStop {
     CallerCapped,
+}
+
+fn http_retry_manager(max_retries: u32) -> Arc<RetryManager<Error>> {
+    Arc::new(RetryManager::new(RetryConfig {
+        max_retries,
+        jitter_ms: 1_000,
+        operation_timeout_ms: None,
+        max_elapsed_ms: Some(180_000),
+        ..RetryConfig::default()
+    }))
 }
 
 /// Provides a raw HTTP client for the Polymarket Gamma API.
 ///
 /// Handles HTTP transport for fetching market data from the public Gamma API.
 /// Retries transient failures per request. No authentication is required.
-/// Uses three retries with exponential backoff and a 180-second total budget.
+/// Defaults to three retries with exponential backoff and a 180-second total budget.
 /// The configured HTTP timeout bounds each attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaRawHttpClient {
     client: HttpClient,
     base_url: String,
@@ -120,12 +130,7 @@ impl PolymarketGammaRawHttpClient {
                 .unwrap_or_else(|| gamma_api_url().to_string())
                 .trim_end_matches('/')
                 .to_string(),
-            retry_manager: Arc::new(RetryManager::new(RetryConfig {
-                jitter_ms: 1_000,
-                operation_timeout_ms: None,
-                max_elapsed_ms: Some(180_000),
-                ..RetryConfig::default()
-            })),
+            retry_manager: http_retry_manager(RetryConfig::default().max_retries),
             limit_tracked_refresh: false,
         })
     }
@@ -522,7 +527,7 @@ pub(crate) fn flatten_event_markets(events: Vec<GammaEvent>) -> Vec<GammaMarket>
 /// Wraps [`PolymarketGammaRawHttpClient`] with instrument parsing: fetch from
 /// the Gamma API and parse into Nautilus types. Stateless with respect to
 /// instrument storage; caching is handled by the instrument provider.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaHttpClient {
     inner: Arc<PolymarketGammaRawHttpClient>,
     clock: &'static AtomicTime,
@@ -576,6 +581,11 @@ impl PolymarketGammaHttpClient {
 
     pub(crate) fn retry_manager(&self) -> &RetryManager<Error> {
         &self.retry_manager
+    }
+
+    pub(crate) fn with_http_max_retries(mut self, max_retries: u32) -> Self {
+        Arc::make_mut(&mut self.inner).retry_manager = http_retry_manager(max_retries);
+        self
     }
 
     pub(crate) fn for_tracked_refresh(&self) -> Self {

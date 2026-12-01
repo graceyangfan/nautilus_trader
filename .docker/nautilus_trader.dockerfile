@@ -1,4 +1,4 @@
-FROM public.ecr.aws/docker/library/rust:1.100.0-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS rust-toolchain
+FROM public.ecr.aws/docker/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS rust-toolchain
 
 # Pin to specific digest for supply-chain security (python:3.13-slim as of 2026-08-23).
 # Keep the version tag: scripts/ci/check-docker-toolchain-pins.bash treats it as the
@@ -46,6 +46,7 @@ COPY scripts/package-version.sh ./scripts/
 COPY python/LICENSE ./python/
 COPY python/nautilus_trader ./python/nautilus_trader
 ARG CARGO_BUILD_JOBS=2
+ARG CARGO_PROFILE_RELEASE_LTO
 ARG TARGETARCH
 ARG TARGETVARIANT
 RUN --mount=type=cache,id=nautilus-registry-$TARGETARCH$TARGETVARIANT,target=/usr/local/cargo/registry,sharing=locked \

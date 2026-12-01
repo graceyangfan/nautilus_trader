@@ -28,6 +28,7 @@ use nautilus_core::{datetime::SECONDS_IN_MINUTE, string::secret::SecretString};
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::identifiers::{AccountId, InstrumentId};
 use nautilus_network::{
+    retry::RetryConfig,
     transport::TransportError,
     websocket::{TransportBackend, proxy::ProxyUrl},
 };
@@ -63,7 +64,7 @@ fn default_updown_assets() -> Vec<String> {
 /// `{asset}-updown-{interval_mins}m-{unix_timestamp}`, where the timestamp is
 /// aligned to the start of the interval. The builder emits slugs for each
 /// configured asset and period.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -192,7 +193,7 @@ impl PolymarketUpDownEventSlugConfig {
 ///
 /// This mirrors the Python adapter's `instrument_config` layering so scoped
 /// market bootstrap can migrate naturally to the Rust/pyO3 live path.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -359,7 +360,7 @@ impl PolymarketInstrumentProviderConfig {
 /// `filters` and `new_market_filter` hold `Arc<dyn InstrumentFilter>` trait objects
 /// and are skipped during serialization; they default to empty/`None` and must be
 /// installed programmatically after deserialization.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -393,6 +394,10 @@ pub struct PolymarketDataClientConfig {
     /// HTTP timeout in seconds.
     #[builder(default = 60)]
     pub http_timeout_secs: u64,
+    /// Maximum retries by the Gamma client per HTTP request. `0` disables these retries.
+    /// The HTTP transport can still replay a request after certain HTTP/2 errors.
+    #[builder(default = RetryConfig::default().max_retries)]
+    pub gamma_http_max_retries: u32,
     /// Timeout in seconds per market and reference-price WebSocket connection attempt,
     /// including reconnects, and for sends waiting for reconnection. Must be positive;
     /// keep it above the 5-second maximum reconnect backoff.
@@ -483,6 +488,7 @@ nautilus_core::impl_pyo3_config_getters!(PolymarketDataClientConfig {
     base_url_gamma: Option<String>,
     base_url_data_api: Option<String>,
     http_timeout_secs: u64,
+    gamma_http_max_retries: u32,
     ws_timeout_secs: u64,
     ws_max_subscriptions: usize,
     update_instruments_interval_mins: Option<u64>,
@@ -663,7 +669,7 @@ impl PolymarketDataClientConfig {
 }
 
 /// Configuration for the Polymarket execution client.
-#[derive(Debug, Clone, Serialize, Deserialize, bon::Builder)]
+#[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
 #[serde(default, deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",

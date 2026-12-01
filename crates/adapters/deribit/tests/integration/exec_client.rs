@@ -94,7 +94,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport},
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use nautilus_network::http::HttpClient;
+use nautilus_network::{http::HttpClient, websocket::TransportBackend};
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde::Deserialize;
@@ -111,7 +111,7 @@ fn load_json(filename: &str) -> Value {
     serde_json::from_str(&content).expect("invalid json")
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 enum CommandResponse {
     #[default]
     Success,
@@ -123,7 +123,7 @@ enum CommandResponse {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CommandResponses {
     submit: CommandResponse,
     cancel: CommandResponse,
@@ -131,7 +131,7 @@ struct CommandResponses {
     cancel_all: CommandResponse,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CommandOrderState {
     Open,
     Cancelled,
@@ -748,7 +748,7 @@ fn create_test_exec_config(addr: SocketAddr) -> DeribitExecutionClientConfig {
         retry_delay_initial_ms: 100,
         retry_delay_max_ms: 1000,
         proxy_url: None,
-        transport_backend: Default::default(),
+        transport_backend: TransportBackend::default(),
         ..Default::default()
     }
 }

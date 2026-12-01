@@ -35,7 +35,11 @@ use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
 use nautilus_common::messages::execution::ModifyOrder;
-use nautilus_core::{AtomicTime, UUID4, UnixNanos, string::secret::SecretString};
+use nautilus_core::{
+    AtomicTime, UUID4, UnixNanos,
+    datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
+    string::secret::SecretString,
+};
 use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
@@ -69,7 +73,7 @@ use crate::{
     websocket::parse::{ParsedOrderEvent, parse_ws_order_status_report},
 };
 
-/// Default GTC / Day order lifetime when the caller did not specify an
+/// Default GTC order lifetime when the caller did not specify an
 /// explicit expire-time. The adapter uses an explicit 28-day window because
 /// the venue has rejected `OrderExpiry = -1` in this path with
 /// `21711 invalid expiry`; this matches the upstream venue convention.
@@ -94,7 +98,7 @@ pub(crate) const MAX_RECONCILIATION_PAGES: usize = 1_000;
 /// Used by the consumption loop to construct typed `OrderEventAny` variants
 /// (`OrderAccepted`, `OrderFilled`, etc.) for tracked orders without a Cache
 /// round-trip. Fields are immutable for the lifetime of an order.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct OrderIdentity {
     pub(crate) instrument_id: InstrumentId,
     pub(crate) strategy_id: StrategyId,
@@ -141,7 +145,7 @@ impl OrderIdentityBinding {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct ChildFillBaseline {
     pub(crate) quantity: Quantity,
     pub(crate) trade_ids: AHashSet<TradeId>,
@@ -158,7 +162,7 @@ enum OrderPublication {
     },
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum CreateResolution {
     #[default]
     Pending,
@@ -565,20 +569,21 @@ pub(crate) fn fills_for_order<'a>(
 /// order still matches the send order. The `kind` records whether the entry
 /// has an originating Nautilus order that should receive a typed
 /// order event on a venue rejection.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct PendingSendTx {
     pub(crate) batch_id: Option<String>,
     pub(crate) connection_epoch: u64,
     pub(crate) kind: PendingSendTxKind,
     pub(crate) submitted_at: UnixNanos,
     pub(crate) nonce: i64,
+    pub(crate) nonce_allocation_id: u64,
     pub(crate) api_key_index: u8,
     pub(crate) tx_hash: String,
 }
 
 /// What kind of sendTx is sitting at this queue position, and whether the
 /// consumption loop has anything cloid-bound to roll back on rejection.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) enum PendingSendTxKind {
     /// Create-order submit. On rejection: emit `OrderRejected`, evict the
     /// cloid_map slot, and forget the order identity.
@@ -651,7 +656,7 @@ const CLOID_INDEX_MAX: u32 = 0x7fff_ffff;
 /// Maximum terminal orders and trade ids retained for reconnect replay.
 const REPLAY_CACHE_CAPACITY: usize = 100_000;
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct RetiredOrderIdentity {
     cloid: ClientOrderId,
     identity: OrderIdentity,
@@ -814,13 +819,13 @@ impl RetiredOrderCache {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TradeDedupSource {
     Live,
     Reconciliation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingOrderAction {
     Modify,
     Cancel,
@@ -1060,7 +1065,7 @@ struct PositionSnapshot {
 ///   reconciliation to prevent duplicate fills.
 /// - **Triggers**: Trigger deduplication suppresses repeated `Ready` frames after
 ///   an order triggers.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct WsDispatchState {
     pub(crate) cloid_map: Arc<DashMap<i64, ClientOrderId>>,
     pub(crate) retired_orders: Arc<RetiredOrderCache>,
@@ -1086,7 +1091,7 @@ pub(crate) struct WsDispatchState {
 
 /// Compact snapshot of the mutable shape of a tracked order used by the
 /// consumption loop to detect real modifies vs unchanged echoes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrderShapeSnapshot {
     pub(crate) quantity: Quantity,
     pub(crate) price: Option<Price>,
@@ -3415,9 +3420,8 @@ fn mint_auth_token(credential: &Credential) -> anyhow::Result<SecretString> {
 
 /// Translate a Nautilus [`TimeInForce`] into the venue's `LighterTimeInForce`.
 ///
-/// For limit-style orders, `Day` is mapped through `GoodTillTime` because
-/// the venue has no `DAY` concept; the engine handles end-of-day expiry on
-/// the client side.
+/// For limit-style orders, `Day` uses `GoodTillTime` with a venue expiry at
+/// the next UTC midnight.
 ///
 /// `post_only` overrides the TIF mapping when set: Lighter exposes a
 /// dedicated `PostOnly` TIF (slot 2) which the venue treats as a maker-only
@@ -3494,9 +3498,10 @@ pub(crate) fn nautilus_to_lighter_order_type(
 ///
 /// - `MARKET`: `ORDER_EXPIRY_IOC` (`0`) because it has no resting trigger
 ///   lifetime.
-/// - Conditional orders: positive expiry from `GTD` or the default GTC window.
+/// - Conditional orders: positive expiry from `DAY`, `GTD`, or the default GTC window.
 ///   Lighter uses `TimeInForce` as the post-trigger execution instruction,
 ///   while `OrderExpiry` controls how long the trigger can rest.
+/// - `Day`: the next UTC midnight, subject to the native minimum lifetime.
 /// - `Gtd` with an explicit expire_time: the millisecond timestamp, provided
 ///   it is within the venue's 5-minute to 30-day lifetime range. When
 ///   `use_gtd` is false, the strategy expiry must fit within the venue's
@@ -3505,18 +3510,27 @@ pub(crate) fn nautilus_to_lighter_order_type(
 ///   is intentionally not applied in this mode.
 /// - `Ioc` / `Fok`: `ORDER_EXPIRY_IOC` (`0`): Lighter requires this exact
 ///   value for IOC semantics; any other value is rejected by the sequencer.
-/// - `Gtc` / `Day` / `Gtd` without expiry: `now_ms + ORDER_EXPIRY_DEFAULT_GTC_MS`.
+/// - `Gtc` / `Gtd` without expiry: `now_ms + ORDER_EXPIRY_DEFAULT_GTC_MS`.
 ///   The adapter uses an explicit 28-day expiry for these TIFs because the
 ///   venue has rejected `-1` with `21711 invalid expiry`.
 pub(crate) fn order_expiry_for(
     order_type: OrderType,
     tif: &TimeInForce,
     expire_time: Option<UnixNanos>,
-    now_ms: i64,
+    now: UnixNanos,
     use_gtd: bool,
 ) -> anyhow::Result<i64> {
     if order_type == OrderType::Market {
         return Ok(ORDER_EXPIRY_IOC);
+    }
+
+    let now_ms = now.as_millis() as i64;
+
+    if *tif == TimeInForce::Day {
+        let day_ms = (SECONDS_IN_DAY * MILLISECONDS_IN_SECOND) as i64;
+        let expiry_ms = now_ms + (day_ms - now_ms.rem_euclid(day_ms));
+        validate_day_order_expiry(now, expiry_ms)?;
+        return Ok(expiry_ms);
     }
 
     if matches!(tif, TimeInForce::Gtd)
@@ -3563,6 +3577,15 @@ pub(crate) fn order_expiry_for(
     }
 
     Ok(now_ms.saturating_add(ORDER_EXPIRY_DEFAULT_GTC_MS))
+}
+
+pub(crate) fn validate_day_order_expiry(now: UnixNanos, expiry_ms: i64) -> anyhow::Result<()> {
+    let now_ms_ceil = now.as_u64().div_ceil(NANOSECONDS_IN_MILLISECOND) as i64;
+    anyhow::ensure!(
+        expiry_ms - now_ms_ceil >= ORDER_EXPIRY_MIN_GTD_MS,
+        "Lighter DAY order expiry must be at least 5 minutes from now (plus 1 second transport margin)",
+    );
+    Ok(())
 }
 
 fn is_conditional_market_order(order_type: OrderType) -> bool {
@@ -5045,14 +5068,15 @@ mod tests {
         assert!(err.to_string().contains("does not support"));
     }
 
-    const NOW_MS: i64 = 1_700_000_000_000;
+    const NOW: UnixNanos = UnixNanos::from_millis(1_700_000_000_000);
+    const NOW_MS: i64 = NOW.as_millis() as i64;
 
     #[rstest]
     fn order_expiry_for_gtd_with_expiry_returns_millis() {
         let expiry_ms = NOW_MS + ORDER_EXPIRY_MIN_GTD_MS + 123;
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, true).unwrap(),
             expiry_ms,
         );
     }
@@ -5065,8 +5089,8 @@ mod tests {
         #[case] expected: &str,
     ) {
         let ts = UnixNanos::from(((NOW_MS + offset_ms) as u64) * 1_000_000);
-        let error = order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, true)
-            .unwrap_err();
+        let error =
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, true).unwrap_err();
 
         assert!(error.to_string().contains(expected));
     }
@@ -5080,7 +5104,7 @@ mod tests {
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
 
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, false).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, false).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5092,7 +5116,7 @@ mod tests {
         let expiry_ms = NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS + 1;
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
 
-        let error = order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW_MS, false)
+        let error = order_expiry_for(OrderType::Limit, &TimeInForce::Gtd, Some(ts), NOW, false)
             .unwrap_err();
 
         assert!(error.to_string().contains("locally managed GTD"));
@@ -5107,7 +5131,7 @@ mod tests {
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
 
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW_MS, false).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW, false).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5117,26 +5141,61 @@ mod tests {
         // The opt-out only rewrites the explicit GTD expiry path; GTC and IOC
         // never carried a strategy expiry and must keep their existing values.
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Gtc, None, NOW_MS, false).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Gtc, None, NOW, false).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &TimeInForce::Ioc, None, NOW_MS, false).unwrap(),
+            order_expiry_for(OrderType::Limit, &TimeInForce::Ioc, None, NOW, false).unwrap(),
             ORDER_EXPIRY_IOC,
         );
     }
 
     #[rstest]
     #[case(TimeInForce::Gtc, None)]
-    #[case(TimeInForce::Day, None)]
     #[case(TimeInForce::Gtd, None)]
     fn order_expiry_for_default_returns_now_plus_28d(
         #[case] tif: TimeInForce,
         #[case] expire: Option<UnixNanos>,
     ) {
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &tif, expire, NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Limit, &tif, expire, NOW, true).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
+        );
+    }
+
+    #[rstest]
+    #[case::midnight(1_700_006_400_000, 1_700_092_800_000, OrderType::Limit, true)]
+    #[case::limit_at_minimum(1_700_006_099_000, 1_700_006_400_000, OrderType::Limit, true)]
+    #[case::conditional(1_700_000_000_000, 1_700_006_400_000, OrderType::StopMarket, false)]
+    fn order_expiry_for_day_returns_next_utc_midnight(
+        #[case] now_ms: u64,
+        #[case] expiry_ms: i64,
+        #[case] order_type: OrderType,
+        #[case] use_gtd: bool,
+    ) {
+        assert_eq!(
+            order_expiry_for(
+                order_type,
+                &TimeInForce::Day,
+                None,
+                UnixNanos::from_millis(now_ms),
+                use_gtd,
+            )
+            .unwrap(),
+            expiry_ms,
+        );
+    }
+
+    #[rstest]
+    fn order_expiry_for_day_denies_lifetime_below_minimum() {
+        let cutoff = UnixNanos::from_millis(1_700_006_099_000);
+        let now = UnixNanos::from(cutoff.as_u64() + 1);
+        let error =
+            order_expiry_for(OrderType::Limit, &TimeInForce::Day, None, now, false).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Lighter DAY order expiry must be at least 5 minutes from now (plus 1 second transport margin)",
         );
     }
 
@@ -5147,7 +5206,7 @@ mod tests {
         // Lighter requires `0` for IOC semantics; -1 is rejected as an
         // invalid expiry timestamp by the sequencer.
         assert_eq!(
-            order_expiry_for(OrderType::Limit, &tif, None, NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Limit, &tif, None, NOW, true).unwrap(),
             ORDER_EXPIRY_IOC
         );
     }
@@ -5155,7 +5214,7 @@ mod tests {
     #[rstest]
     fn order_expiry_for_market_orders_returns_zero() {
         assert_eq!(
-            order_expiry_for(OrderType::Market, &TimeInForce::Gtc, None, NOW_MS, true).unwrap(),
+            order_expiry_for(OrderType::Market, &TimeInForce::Gtc, None, NOW, true).unwrap(),
             ORDER_EXPIRY_IOC
         );
     }
@@ -5167,7 +5226,7 @@ mod tests {
         #[case] order_type: OrderType,
     ) {
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Gtc, None, NOW_MS, true).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Gtc, None, NOW, true).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5181,7 +5240,7 @@ mod tests {
         let expiry_ms = NOW_MS + ORDER_EXPIRY_MIN_GTD_MS + 456;
         let ts = UnixNanos::from((expiry_ms as u64) * 1_000_000);
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW_MS, true).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Gtd, Some(ts), NOW, true).unwrap(),
             expiry_ms,
         );
     }
@@ -5191,7 +5250,7 @@ mod tests {
     #[case(OrderType::LimitIfTouched)]
     fn order_expiry_for_conditional_limit_ioc_uses_positive_expiry(#[case] order_type: OrderType) {
         assert_eq!(
-            order_expiry_for(order_type, &TimeInForce::Ioc, None, NOW_MS, true).unwrap(),
+            order_expiry_for(order_type, &TimeInForce::Ioc, None, NOW, true).unwrap(),
             NOW_MS + ORDER_EXPIRY_DEFAULT_GTC_MS,
         );
     }
@@ -5380,6 +5439,7 @@ mod tests {
             },
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
         }
@@ -5392,6 +5452,7 @@ mod tests {
             kind: PendingSendTxKind::Other,
             submitted_at: UnixNanos::from(submitted_at_ns),
             nonce,
+            nonce_allocation_id: 0,
             api_key_index: 0,
             tx_hash: format!("hash{nonce:02x}"),
         }

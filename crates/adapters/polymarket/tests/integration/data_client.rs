@@ -1050,6 +1050,53 @@ async fn test_request_instrument_failure_completes(#[case] reply: Value, #[case]
 
 #[rstest]
 #[tokio::test]
+async fn test_request_instrument_cancelled_completes_once() {
+    let state = TestServerState::default();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    state
+        .gamma_replies
+        .lock()
+        .await
+        .push_back((serde_json::json!([]), Some(release.clone())));
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx) = create_test_data_client(addr);
+    let request = RequestInstrument::new(
+        yes_instrument_id(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+    let request_id = request.request_id;
+    client.request_instrument(request).unwrap();
+    wait_until_async(
+        || async { state.gamma_request_count.load(Ordering::Relaxed) == 1 },
+        Duration::from_secs(2),
+    )
+    .await;
+    client.stop().unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected cancellation failure, was {event:?}");
+    };
+    assert_eq!(failure.request_id, request_id);
+    assert!(failure.reason.contains("cancelled"));
+    assert!(failure.response.is_none());
+    client.disconnect().await.unwrap();
+    release.add_permits(1);
+    assert!(
+        rx.try_recv().is_err(),
+        "cancelled request must complete once"
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_bulk_request_publishes_definitions_only_when_unbounded(
     #[values(false, true)] bounded: bool,
 ) {

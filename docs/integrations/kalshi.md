@@ -349,9 +349,13 @@ A nonempty starting `cursor` is rejected.
 
 ### Metadata refreshes
 
-The data client refreshes metadata after each configured interval elapses from the preceding
-refresh's completion. It also refreshes before processing events from a new WebSocket generation
-and after lifecycle subscription acknowledgment. A failed refresh stops the stream.
+The data client continues delivering WebSocket market data during periodic metadata scans. It starts
+the next scan one configured interval after the preceding full refresh completes.
+
+The client waits for REST at startup and after a new WebSocket generation, lifecycle subscription
+acknowledgment, lifecycle sequence gap, or selected lifecycle notification. The REST read finishes
+before the client processes subsequent books, quotes, or trades. A failed periodic scan or
+synchronous refresh stops the stream.
 
 ## Market data
 
@@ -469,11 +473,9 @@ Quiet markets do not trigger stale-feed recovery.
   definitions supersede them. Duplicate or older notifications are ignored.
 - **Stream failures**: Unknown states, contradictory metadata, and malformed selected-market
   notifications stop the stream. An unavailable definition never implies closure.
-- **Response guard**: A correlated instrument response which contradicts newer lifecycle metadata
-  fails before it can replace the data engine's instrument cache. A selected-market request which
-  overlaps recovery can fail without a correlated response. Retry it after recovery completes.
-- **Refresh triggers**: The client refreshes REST definitions after a selected notification and
-  after a lifecycle sequence gap.
+- **Instrument requests without `start` or `end`** keep the data engine's newer published definition
+  when REST contradicts it for a selected market. The client logs the conflict and discards the
+  entire response, including other markets in a bulk request. Retry once REST reflects the update.
 - **Missing timestamps**: A notification without `sending_ts_ms` triggers fresh REST verification
   without applying an unordered overlay.
 - **Unchanged data**: Unchanged definitions and statuses produce no additional events. Snapshot
@@ -505,11 +507,12 @@ Quiet markets do not trigger stale-feed recovery.
   and `settlement_ts`.
 - **Verification**: A `settled` notification triggers REST verification without replacing a prior
   `PostClose` status.
-- **Rechecks**: If final metadata is not ready, the client rechecks after 250 milliseconds, 500
-  milliseconds, 1 second, and 2 seconds. Scheduled metadata refreshes provide recovery if these
-  checks fail.
-- **Deduplication**: Repeated final evidence is deduplicated across explicit reconnects; conflicting evidence
-  fails explicitly.
+- **Rechecks** run after 250 milliseconds, 500 milliseconds, 1 second, and 2 seconds while final
+  metadata is pending. The client logs failed rechecks and continues periodic scans.
+- **Final evidence** applies the final status, result, and settlement fields even if the response
+  carries older metadata. The client retains the newer remaining fields.
+- **Repeated final evidence** is deduplicated across explicit reconnects. Conflicting settlement
+  values or timestamps fail explicitly.
 - **Execution barrier**: Execution-enabled runtimes add the reconciliation barrier described in
   [Settlement and restart](#settlement-and-restart).
 
@@ -678,6 +681,11 @@ Before dispatch, the adapter checks:
   temporarily remove readiness.
   Orders submitted during that window are denied; retry with a new client order ID after recovery
   publishes a fresh account balance and the engine consumes it.
+- **Overlapping submissions**: Reservations, acknowledgments that report the full quantity unfilled,
+  and rejections can overtake a recovery pass. The client discards the pass and stays ready when the
+  current session already covers the venue evidence and the pass has no order changes beyond
+  acceptance. When the pass detects a change that requires reconciliation, admission pauses until
+  recovery.
 - **Reservations**: Each admission reserves principal and fees before dispatch. Concurrent
   submissions cannot reuse the same cash or reducible contracts, and stale balance responses cannot
   erase newer holds.
@@ -961,7 +969,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
 - **Incomplete recovery**: Missing identities, fees, pagination, or conflicting evidence keep
-  recovery incomplete.
+  recovery incomplete. Conflicting order terms remain pending across retries until REST covers
+  them. After cash is initialized, recovery can complete if REST covers the notices received
+  during the pass. If the balance changes between reads, the ending balance must match the cash
+  projected from fills and settlements. During cold startup, new private evidence or differing
+  balances force another pass.
 
 #### Recovered orders
 
@@ -1009,12 +1021,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 
 #### Lookback and history
 
-- **Unbounded lookback**: The default can include historical fills without cached order context and
-  fail startup.
+- **Unbounded lookback**: The default can include historical fills without cached context.
+  Startup fails unless mass status can [omit the affected orders](#order-and-fill-reports).
 - **Bounded lookback**: `reconciliation_lookback_mins` limits inactive-order and fill replay while
   retaining every resting order on the configured shard, every order with a fill inside the window,
   and every other order updated inside it.
-- **Context requirement**: Any retained filled order still needs sufficient context.
 - **Position-only history**: Notifications can require coverage of the market's full cumulative
   traded volume, including offsetting fills. Purged orders, restarts without retained history, or
   trades through another client can leave gaps. These gaps keep the client unready and withhold
@@ -1025,8 +1036,9 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Polling**: A one-second timer requests serial recovery while the private WebSocket is active.
   Passes can run back to back when reads take longer than the interval. Basic and Advanced accounts
   have one balance read per second; each open order also requires event and series fee reads.
-- **Account history**: Each successful recovery publishes `AccountState`, including unchanged
-  balances. Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
+- **Account history**: Each applied recovery publishes `AccountState`, including unchanged balances.
+  Passes discarded after local submission activity publish no account state.
+  Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
   `purge_account_events_lookback_mins` to bound in-memory history. Set `purge_from_database=True`
   to also purge persisted Redis account events. This flag also applies to closed-order and
   closed-position purges. PostgreSQL retains the full account history for replay. Check the
@@ -1037,13 +1049,24 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 ### Order and fill reports
 
 - **Targeted reports**: Order reports require cached order context.
-- **Aggregate omissions**: An external order without command metadata can be omitted only after
-  validating zero filled quantity and no associated fills in complete live and archived history.
-  Nonzero fills, associated fills, or incomplete history fail the aggregate request.
-- **Report completeness**: Bulk reports warn about omissions, and mass status sets
+- **Unfilled orders**: Bulk order reports and mass status can omit an external order without
+  command metadata after confirming zero filled quantity and no associated fills in complete
+  live and archived history. Associated fills or incomplete history fail the request. Each
+  omission requires a live fill lookup and a full ticker-scoped archived fill scan, including
+  history before the requested report window.
+- **Prior-session filled orders**: Bulk order reports require context for filled orders. After
+  private recovery, mass status can omit a terminal order and its fills if its last update
+  precedes the private recovery start and the lookback covers the order's full lifetime.
+  A flat current position record, or a settled record if there is no current position, must be
+  at least as recent as the last fill.
+  Cached or private open positions and other filled order reports for the market block omission.
+  Unapplied fills remain subject to the local settlement checks. Retained reports must keep
+  the private recovery start after the omitted orders, and current positions must cover
+  the timestamps of retained fills for their markets.
+  With a bounded lookback, a market with an open cached position needs a current position report
+  or all retained fills for that market already recorded on their cached orders.
+- **Report completeness**: Bulk reports and mass status warn about omissions. Mass status sets
   `reports_complete=false` while preserving independent cash holds.
-- **Omission cost**: Each omission requires a live fill lookup and a full ticker-scoped archived
-  fill scan, including history before the requested report window.
 - **Deduplication**: Stable fill IDs deduplicate REST, stream, query, and explicit reconnect evidence.
   Position snapshots do not create fills.
 - **Flat reports**: An explicit flat report is required when a tracked market becomes flat; a
@@ -1216,7 +1239,7 @@ cached orders. Keep clients active until their positions settle.
 | `http_timeout_secs`                | `60`         | REST attempt timeout in seconds.                                                 |
 | `ws_timeout_secs`                  | `30`         | WebSocket connection, subscription-restoration, and lifecycle-bootstrap timeout. |
 | `book_snapshot_timeout_secs`       | `10`         | Initial and recovery snapshot deadline; `0` disables deadlines.                  |
-| `update_instruments_interval_mins` | `60`         | Interval (minutes) after each instrument refresh completes.                      |
+| `update_instruments_interval_mins` | `60`         | Interval (minutes) after a full metadata refresh completes.                      |
 | `transport_backend`                | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                           |
 
 ### Execution client configuration options

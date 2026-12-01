@@ -2412,7 +2412,7 @@ async fn resolve_order_context(
 
 // Restores price and trigger fields omitted from unfilled user-channel reports
 // using submit-time metadata keyed by client_order_id.
-#[derive(Debug, Default, Clone)]
+#[derive(Clone, Debug, Default)]
 struct OrderContext {
     price: Option<Price>,
     trigger_price: Option<Price>,
@@ -2438,7 +2438,10 @@ mod tests {
         messages::{ExecutionEvent, ExecutionReport},
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
     };
-    use nautilus_live::{manager::ExecutionManager, node::LiveNode};
+    use nautilus_live::{
+        manager::{ExecutionManager, ExecutionManagerConfig},
+        node::LiveNode,
+    };
     use nautilus_model::{
         accounts::CashAccount,
         enums::{AccountType, OrderSide, TimeInForce},
@@ -3519,7 +3522,7 @@ mod tests {
         let mut manager = ExecutionManager::new(
             kernel.clock.clone(),
             kernel.cache.clone(),
-            Default::default(),
+            ExecutionManagerConfig::default(),
         )
         .unwrap();
         let full_order = spec.state.lock().order.clone();

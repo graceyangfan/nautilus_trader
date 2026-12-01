@@ -1807,7 +1807,7 @@ impl BlockchainExecutionClient {
 }
 
 /// Result of authenticating every persisted signed transaction in one execution database.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PayloadStorageCheck {
     /// Whether payload protection is active.
     pub protected: bool,
@@ -1843,7 +1843,7 @@ impl From<ExecutionPayloadCheck> for PayloadStorageCheck {
 }
 
 // A broadcast transaction awaiting finality, occupying the single in-flight slot.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct InFlightTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1851,7 +1851,7 @@ struct InFlightTransaction {
     purpose: TransactionPurpose,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RecoveryTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1865,7 +1865,7 @@ struct RecoveryTransaction {
 /// only when preparation fails before signing; from persistence onward the slot is never
 /// released on failure, because the database may have committed before its acknowledgement
 /// was lost.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum InFlightSlot {
     /// Claimed before preparation; no signed transaction exists yet.
     Preparing(TransactionPurpose),
@@ -1875,7 +1875,7 @@ enum InFlightSlot {
     AwaitingFinality(InFlightTransaction),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct IncludedTransaction {
     intent_id: i64,
     nonce: u64,
@@ -1885,14 +1885,14 @@ struct IncludedTransaction {
     finality: StableFinality,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct StableFinality {
     decisions: Vec<ExecutionVerificationDecision>,
     inclusion_header: ExecutionVerifiedHeader,
     finalized_headers: Vec<ExecutionVerifiedHeader>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum TransactionAuthorization {
     Wrap {
         weth: Address,
@@ -1959,7 +1959,7 @@ struct TransactionLimits {
     receipt_timeout_secs: u64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct QuoteSpendCeiling {
     spend_token: Address,
     spend_token_decimals: u8,
@@ -2118,7 +2118,7 @@ fn durable_verified_header(header: &VerifiedBlockHeader) -> ExecutionVerifiedHea
 /// signing, persistence, and broadcast policy cannot drift between operator transactions
 /// and order flow. Carries only `Send` state so order submission can run on a spawned task
 /// after the synchronous trait method returns.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct TransactionExecutor {
     http_rpc_client: Arc<BlockchainHttpRpcClient>,
     verification: VerificationCoordinator,
@@ -3778,7 +3778,7 @@ struct SwapPlan {
     profiler_position: Option<BlockPosition>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct SwapQuoteAnchors {
     watermark: VerifiedBlockHeader,
     state: VerifiedBlockHeader,
@@ -3791,7 +3791,7 @@ struct SwapQuoteAnchors {
     precondition_decisions: Vec<ExecutionVerificationDecision>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum SwapQuoteKind {
     ExactInput(U256),
     ExactOutput(U256),
@@ -7350,7 +7350,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .ensure_execution_verification_schema(&ExecutionVerificationBootstrap {
-                chain_id: 42_161,
+                chain_id: 42161,
                 wallet_address: WALLET,
                 manifest_version: &verification.manifest_version,
                 manifest_digest: &verification.manifest_digest,
@@ -7401,7 +7401,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .ensure_execution_verification_schema(&ExecutionVerificationBootstrap {
-                chain_id: 42_161,
+                chain_id: 42161,
                 wallet_address: WALLET,
                 manifest_version: &verification.manifest_version,
                 manifest_digest: &verification.manifest_digest,
@@ -7750,18 +7750,18 @@ mod tests {
             database.reserve_execution_payload_seal(keys).await.unwrap();
             let transaction_hash = tx_hash.to_string();
             let context =
-                payload_context_identity(intent, &transaction_hash, 42_161, keys.deployment_id())
+                payload_context_identity(intent, &transaction_hash, 42161, keys.deployment_id())
                     .unwrap();
             let envelope = keys.seal(raw_transaction, &context).unwrap();
             database
-                .add_execution_transaction_envelope(intent.id, 42_161, &transaction_hash, &envelope)
+                .add_execution_transaction_envelope(intent.id, 42161, &transaction_hash, &envelope)
                 .await
                 .unwrap();
         } else {
             database
                 .add_execution_transaction_hash(
                     intent.id,
-                    42_161,
+                    42161,
                     &tx_hash.to_string(),
                     raw_transaction,
                 )
@@ -8593,7 +8593,7 @@ mod tests {
         let signed = crate::execution::transaction::DecodedSignedTransaction {
             hash: B256::from([1; 32]),
             signer: Address::from_str(WALLET).unwrap(),
-            chain_id: 42_161,
+            chain_id: 42161,
             nonce: 7,
             to: ROUTER_ADDRESS,
             value: U256::ZERO,
@@ -8724,7 +8724,7 @@ mod tests {
         let signed = crate::execution::transaction::DecodedSignedTransaction {
             hash: B256::from([1; 32]),
             signer: Address::from_str(WALLET).unwrap(),
-            chain_id: 42_161,
+            chain_id: 42161,
             nonce: 7,
             to: ROUTER_ADDRESS,
             value: U256::ZERO,
@@ -14792,7 +14792,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .load_execution_verification_position(
-                42_161,
+                42161,
                 WALLET,
                 &verification.manifest_version,
                 &verification.manifest_digest,
@@ -14806,7 +14806,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .load_execution_verification_resume(
-                42_161,
+                42161,
                 WALLET,
                 &verification.manifest_version,
                 &verification.manifest_digest,
@@ -15732,7 +15732,7 @@ mod tests {
         ExecutionIntentRow {
             id,
             schema_version: crate::execution::transaction::EXECUTION_SCHEMA_VERSION,
-            chain_id: 42_161,
+            chain_id: 42161,
             wallet_address: WALLET.to_string(),
             nonce: None,
             purpose: "wrap".to_string(),
@@ -15906,7 +15906,7 @@ mod tests {
         assert_eq!(persisted_hash, expected_hash);
 
         let snapshot = database
-            .load_execution_verification_migration_snapshot(42_161, WALLET)
+            .load_execution_verification_migration_snapshot(42161, WALLET)
             .await
             .unwrap();
         let nonce_verification = required_verification(
@@ -15973,7 +15973,7 @@ mod tests {
         let migrated = database.get_execution_intent(intent.id).await.unwrap();
         let resume = database
             .load_execution_verification_resume(
-                42_161,
+                42161,
                 WALLET,
                 &client
                     .config
@@ -16017,7 +16017,7 @@ mod tests {
         persist_test_wrap_broadcast(database, client.payload_keys.as_deref()).await;
         let resume = database
             .load_execution_verification_resume(
-                42_161,
+                42161,
                 WALLET,
                 &client
                     .config
@@ -16129,7 +16129,7 @@ mod tests {
             }
             let resume = database
                 .load_execution_verification_resume(
-                    42_161,
+                    42161,
                     WALLET,
                     &client
                         .config

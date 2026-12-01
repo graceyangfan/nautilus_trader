@@ -2028,7 +2028,7 @@ fn test_quantity_commission_reconciliation_detects_net_zero_crossing(
             .map(|fill| (fill.account_id, fill.instrument_id, fill.trade_id))
             .collect()
     } else {
-        Default::default()
+        IndexSet::new()
     };
     assert_eq!(result.order_only_fill_keys, expected_keys);
 }

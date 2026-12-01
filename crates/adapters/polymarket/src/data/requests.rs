@@ -43,7 +43,10 @@ use super::{
 use crate::{
     common::consts::POLYMARKET_VENUE,
     filters::{market_closed, set_market_closed},
-    providers::{extract_condition_id, fetch_configured_instruments, fetch_instruments},
+    providers::{
+        extract_condition_id, fetch_configured_candidates, fetch_instrument_sources,
+        retain_first_instruments,
+    },
     resolve::{
         PolymarketResolveRequestSummaryData, RESOLVE_REQUEST_TYPE_NAME, ResolveBatchErrorMode,
         ResolveRequestSummary, ResolveWatchSelectionMode, collect_resolve_watch_selection,
@@ -194,6 +197,9 @@ pub(super) fn request_data(client: &PolymarketDataClient, request: RequestCustom
 }
 
 pub(super) fn request_instruments(client: &PolymarketDataClient, request: RequestInstruments) {
+    let Ok(recovery) = client.tick_recovery() else {
+        return;
+    };
     let sender = client.data_sender.clone();
     let http = client.provider.http_client().clone();
     let filters = client.provider.filters();
@@ -216,12 +222,14 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
 
         let instruments = if instrument_config.should_load_all() || instrument_config.has_load_ids()
         {
-            fetch_configured_instruments(&http, &instrument_config, &filters).await
+            fetch_configured_candidates(&http, &instrument_config, &filters).await
         } else {
-            fetch_instruments(&http, &filters).await
+            fetch_instrument_sources(&http, &filters)
+                .await
+                .map(|rows| (rows, vec![]))
         };
 
-        let instruments = match instruments {
+        let (mut candidates, explicit) = match instruments {
             Ok(instruments) => instruments,
             Err(e) => {
                 log::error!("Failed to fetch Polymarket instruments: {e}");
@@ -229,29 +237,52 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
             }
         };
 
-        let update_state = instrument_update_state.lock();
-        let terminal = closed_condition_ids.lock();
-        let cached = instruments_cache.load();
-        let mut effective_instruments = Vec::with_capacity(instruments.len());
-        let now_ns = clock.get_time_ns();
+        let checks = if publish {
+            recovery.observe_batch(&snapshot, candidates.iter().chain(&explicit))
+        } else {
+            Vec::new()
+        };
 
-        for instrument in instruments {
-            let instrument =
-                instrument_response_definition(instrument, &snapshot, &cached, &terminal);
-            let instrument = match update_state.compose_instrument(&instrument) {
-                Ok(instrument) => instrument,
-                Err(e) => {
-                    log::error!(
-                        "Failed to apply live tick to instrument {}: {e}",
-                        instrument.id()
-                    );
-                    continue;
-                }
+        retain_first_instruments(&mut candidates);
+
+        // Predicates are user code and can inspect the cache. Retry selection if
+        // a definition, terminal condition or WebSocket tick changed meanwhile.
+        let (update_state, terminal, cached, effective_instruments) = loop {
+            let state = instrument_update_state.lock();
+            let revision = state.tick_revision;
+            let cached = Arc::clone(&instruments_cache.load());
+            let closed = closed_condition_ids.lock().clone();
+            let compose = |instrument: &InstrumentAny| {
+                let instrument =
+                    instrument_response_definition(instrument.clone(), &snapshot, &cached, &closed);
+                state
+                    .compose_instrument(&instrument, cached.get(&instrument.id()))
+                    .inspect_err(|e| {
+                        log::error!("Failed to compose instrument {}: {e}", instrument.id());
+                    })
+                    .ok()
             };
+            let mut effective: Vec<_> = candidates.iter().filter_map(compose).collect();
+            let scoped: Vec<_> = explicit.iter().filter_map(compose).collect();
+            drop(state);
 
-            effective_instruments.push(instrument);
-        }
+            effective.retain(|inst| filters.iter().all(|f| f.accept(inst)));
+            effective.extend(scoped);
+            let mut seen = AHashSet::new();
+            effective.retain(|inst| seen.insert(inst.id()));
 
+            let state = instrument_update_state.lock();
+            let terminal = closed_condition_ids.lock();
+
+            if state.tick_revision == revision
+                && Arc::ptr_eq(&cached, &instruments_cache.load())
+                && *terminal == closed
+            {
+                break (state, terminal, cached, effective);
+            }
+        };
+
+        let now_ns = clock.get_time_ns();
         let cached_count = if !publish || update_state.retired {
             0
         } else {
@@ -300,6 +331,8 @@ pub(super) fn request_instruments(client: &PolymarketDataClient, request: Reques
         if let Err(e) = sender.send(DataEvent::Response(response)) {
             log::error!("Failed to send instruments response: {e}");
         }
+
+        recovery.schedule(checks);
     };
 
     if let Err(e) = client.tasks.spawn(future) {
@@ -312,6 +345,7 @@ pub(super) fn request_instrument(
     request: RequestInstrument,
 ) -> anyhow::Result<()> {
     let instrument_id = request.single_instrument_id()?;
+    let recovery = client.tick_recovery()?;
     let http = client.provider.http_client().clone();
     let sender = client.data_sender.clone();
     let instruments_cache = client.instruments.clone();
@@ -328,70 +362,92 @@ pub(super) fn request_instrument(
     let tasks = client.tasks.spawner()?;
     let cancellation = tasks.cancellation_token();
     tasks.spawn(async move {
-        let snapshot = Arc::clone(&instruments_cache.load());
-        let fetch = async {
+        let result = async {
             let condition_id = extract_condition_id(&instrument_id)?;
-            let query = crate::http::query::GetGammaMarketsParams {
+            let query_params = crate::http::query::GetGammaMarketsParams {
                 condition_ids: Some(vec![condition_id]),
                 ..Default::default()
             };
-            http.request_instruments_by_params(query)
+            let snapshot = Arc::clone(&instruments_cache.load());
+            let inst = http.request_instruments_by_params(query_params)
                 .await
                 .with_context(|| format!("Failed to fetch {instrument_id} from Gamma API"))?
                 .into_iter()
                 .find(|i| i.id() == instrument_id)
-                .with_context(|| format!("Instrument {instrument_id} not found on Polymarket"))
-        };
-        let result = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(anyhow::anyhow!("Polymarket instrument request cancelled")),
-            result = fetch => result,
-        };
-        let event = result.and_then(|inst| {
-            let update_state = instrument_update_state.lock();
-            let inst = instrument_response_definition(
-                inst, &snapshot, &instruments_cache.load(), &closed_condition_ids.lock(),
-            );
-            let inst = update_state.compose_instrument(&inst)
-                .with_context(|| format!("Failed to apply live tick to {instrument_id}"))?;
+                .with_context(|| format!("Instrument {instrument_id} not found on Polymarket"))?;
+            let check = if publish {
+                recovery.observe_batch(&snapshot, [&inst]).pop()
+            } else {
+                None
+            };
 
-            if publish && is_instrument_expired_and_not_reported_open(&inst, clock.get_time_ns()) {
-                log::debug!(
-                    "Skipping expired instrument {instrument_id} during request_instrument cache update"
+            let inst = {
+                let update_state = instrument_update_state.lock();
+                let cached = instruments_cache.load();
+                let inst = instrument_response_definition(
+                    inst,
+                    &snapshot,
+                    &cached,
+                    &closed_condition_ids.lock(),
                 );
-            } else if publish {
-                apply_live_instrument_locked(
-                    &closed_condition_ids,
-                    &update_state,
-                    &instruments_cache,
-                    &token_meta,
-                    &inst,
-                    |instrument| {
-                        // Publish onto the data bus so other clients (e.g. the exec
-                        // client's token map) can update from the same fetch.
-                        if let Err(e) = sender.send(DataEvent::Data(instrument.clone().into())) {
-                            log::warn!("Failed to publish instrument {instrument_id}: {e}");
-                        }
-                    },
-                );
+
+                let inst = update_state.compose_instrument(&inst, cached.get(&instrument_id))
+                    .with_context(|| format!("Failed to apply live tick to {instrument_id}"))?;
+
+                if publish
+                    && is_instrument_expired_and_not_reported_open(&inst, clock.get_time_ns())
+                {
+                    log::debug!(
+                        "Skipping expired instrument {instrument_id} during request_instrument cache update"
+                    );
+                } else if publish {
+                    apply_live_instrument_locked(
+                        &closed_condition_ids,
+                        &update_state,
+                        &instruments_cache,
+                        &token_meta,
+                        &inst,
+                        |instrument| {
+                            // Publish onto the data bus so other clients (e.g. the exec
+                            // client's token map) can update from the same fetch.
+                            if let Err(e) = sender.send(DataEvent::Data(instrument.clone().into()))
+                            {
+                                log::warn!("Failed to publish instrument {instrument_id}: {e}");
+                            }
+                        },
+                    );
+                }
+
+                inst
+            };
+
+            if let Some(check) = check {
+                recovery.check(check).await;
             }
 
-            let inst = instrument_response_definition(
-                inst, &snapshot, &instruments_cache.load(), &closed_condition_ids.lock(),
-            );
-            Ok(DataEvent::Response(DataResponse::Instrument(Box::new(
-                InstrumentResponse::new(
-                    request_id,
-                    client_id,
-                    instrument_id,
-                    inst,
-                    datetime_to_unix_nanos(start),
-                    datetime_to_unix_nanos(end),
-                    clock.get_time_ns(),
-                    params,
-                ),
-            ))))
-        }).unwrap_or_else(|e| DataEvent::RequestFailed(DataRequestFailed {
+            let update_state = instrument_update_state.lock();
+            let cached = instruments_cache.load();
+            let terminal = closed_condition_ids.lock();
+            let inst = instrument_response_definition(inst, &snapshot, &cached, &terminal);
+            let inst = update_state.compose_instrument(&inst, cached.get(&instrument_id))
+                .with_context(|| format!("Failed to apply live tick to {instrument_id}"))?;
+
+            Ok::<_, anyhow::Error>(DataEvent::Response(DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                request_id,
+                client_id,
+                instrument_id,
+                inst,
+                datetime_to_unix_nanos(start),
+                datetime_to_unix_nanos(end),
+                clock.get_time_ns(),
+                params,
+            )))))
+        };
+        let event = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(anyhow::anyhow!("Polymarket instrument request cancelled")),
+            result = result => result,
+        }.unwrap_or_else(|e| DataEvent::RequestFailed(DataRequestFailed {
             request_id,
             reason: format!("{e:#}"),
             response: None,

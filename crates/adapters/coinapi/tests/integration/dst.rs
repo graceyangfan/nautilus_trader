@@ -30,7 +30,7 @@ use nautilus_coinapi::{
     },
     loaders::CoinApiDataLoader,
 };
-use nautilus_core::{UnixNanos, string::secret::SecretString};
+use nautilus_core::{UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
 use nautilus_model::{
     data::Bar,
     identifiers::InstrumentId,
@@ -137,6 +137,7 @@ fn assert_request(request: &str, target: &str, config: &CoinApiHttpConfig) {
             "accept-encoding: gzip",
             "accept: application/json",
             &host,
+            &format!("user-agent: {NAUTILUS_USER_AGENT}"),
             "x-coinapi-key: test-api-key",
             "x-referrer: nautilus",
         ]
@@ -145,7 +146,7 @@ fn assert_request(request: &str, target: &str, config: &CoinApiHttpConfig) {
     assert_eq!(
         request,
         format!(
-            "GET {target} HTTP/1.1\r\naccept: application/json\r\naccept-encoding: gzip\r\n{host}\r\nx-coinapi-key: test-api-key\r\nx-referrer: nautilus\r\n\r\n"
+            "GET {target} HTTP/1.1\r\naccept: application/json\r\naccept-encoding: gzip\r\n{host}\r\nuser-agent: {NAUTILUS_USER_AGENT}\r\nx-coinapi-key: test-api-key\r\nx-referrer: nautilus\r\n\r\n"
         )
     );
 }
@@ -782,6 +783,7 @@ async fn data_config_routes_rest_through_explicit_proxy() {
             "accept: application/json",
             "host: coinapi.invalid",
             "proxy-authorization: Basic dXNlcjpzZWNyZXQ=",
+            &format!("user-agent: {NAUTILUS_USER_AGENT}"),
             "x-coinapi-key: test-api-key",
             "x-referrer: nautilus",
         ]
@@ -1884,7 +1886,7 @@ async fn loader_reuses_metadata_for_multiple_requests() {
     let loader =
         CoinApiDataLoader::with_http_config(Some(SecretString::from("test-api-key")), http);
     let instruments = loader
-        .request_instruments(&selections, &Default::default())
+        .request_instruments(&selections, &HashMap::new())
         .await
         .unwrap();
     let start = UnixNanos::from("2026-09-23T09:09:00Z".parse::<Timestamp>().unwrap());
@@ -2025,7 +2027,7 @@ async fn loader_failed_batch_refresh_preserves_registry() {
         .add_instrument(old.instrument.clone(), Some(old.symbol_id), Some(27_576))
         .unwrap();
     let error = loader
-        .request_instruments(&selections, &Default::default())
+        .request_instruments(&selections, &HashMap::new())
         .await
         .unwrap_err();
     let requests = peer.await.unwrap();
@@ -2205,7 +2207,7 @@ async fn loader_maps_numeric_symbols_from_requested_metadata() {
         .collect();
 
     let instruments = loader
-        .request_instruments(&instrument_selections, &Default::default())
+        .request_instruments(&instrument_selections, &HashMap::new())
         .await
         .unwrap();
     let dir = TempDir::new().unwrap();

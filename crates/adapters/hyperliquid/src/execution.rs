@@ -513,9 +513,10 @@ impl HyperliquidExecutionClient {
         let requested_at = self.clock.get_time_ns();
         let instruments = self
             .http_client
-            .request_instruments()
+            .request_instruments_with_statuses()
             .await
-            .context("failed to request Hyperliquid instruments")?;
+            .context("failed to request Hyperliquid instruments")?
+            .instruments;
 
         if instruments.is_empty() {
             log::warn!(
@@ -982,9 +983,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        self.instrument_subscription.take();
+        if self.instrument_subscription.take().is_some() {
+            // The subscription can miss instrument updates until the next bootstrap
+            self.instruments_pending
+                .borrow_mut()
+                .get_or_insert_default();
+        }
 
-        if self.core.is_stopped() {
+        if self.core.is_stopped() && self.core.is_disconnected() {
             return Ok(());
         }
 
@@ -3363,7 +3369,7 @@ async fn fetch_reconnect_reports(
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RecoveryWindow {
     ts_start: UnixNanos,
     generation: u64,
@@ -3574,7 +3580,7 @@ fn opening_report(report: &OrderStatusReport) -> OrderStatusReport {
     opening
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
@@ -4963,11 +4969,16 @@ fn handle_execution_report(
                 emitter.send_fill_report(fill_report);
             }
 
-            // Skip cleanup while a cancel-replace fill is buffered; the
-            // replacement ACCEPTED still needs to resolve the cloid (GH-3972).
+            // An ordinary fill completes the order when dispatch reaches the submitted size.
+            // A reduce-only fill can complete at a smaller size after a venue FILLED marker.
             if let Some(id) = client_order_id
-                && pending_filled_cloids.contains(&id)
-                && dispatch_state.buffered_fill_count(&id) == 0
+                && (outcome == DispatchOutcome::Tracked
+                    && dispatch_state.filled_orders.contains(&id)
+                    || pending_filled_cloids.contains(&id)
+                        && dispatch_state.buffered_fill_count(&id) == 0
+                        && dispatch_state
+                            .lookup_context(&id)
+                            .is_some_and(|ctx| ctx.is_reduce_only))
             {
                 pending_filled_cloids.remove(&id);
                 remove_cloid_mapping_for_client_order_id(
@@ -5394,10 +5405,14 @@ mod tests {
     }
 
     #[rstest]
+    #[case::healthy(false, None)]
+    #[case::invalid_collateral(false, Some("failed to resolve perp collateral currency"))]
+    #[case::no_metadata(true, Some("no usable metadata"))]
     #[tokio::test]
     async fn test_bootstrap_merges_buffered_instruments(
         #[values(false, true)] empty_universe: bool,
-        #[values(false, true)] fail_initial: bool,
+        #[case] reject_metadata: bool,
+        #[case] initial_error: Option<&str>,
     ) {
         let meta: PerpMeta = load_test_data("http_meta_perp_sample.json");
         let buffered_meta: PerpMeta = serde_json::from_value(json!({"universe": [
@@ -5412,14 +5427,19 @@ mod tests {
             .iter()
             .map(|def| create_instrument_from_def(def, UnixNanos::from(123)).unwrap())
             .collect();
-        let failing = Arc::new(std::sync::atomic::AtomicBool::new(fail_initial));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(initial_error.is_some()));
         let failing_request = failing.clone();
         let app = Router::new().route(
             "/info",
             post(move |Json(request): Json<Value>| {
                 let failing = failing_request.clone();
                 let meta = serde_json::to_value(&meta).unwrap();
+
                 async move {
+                    if reject_metadata && failing.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Json(Value::Null);
+                    }
+
                     Json(match request["type"].as_str().unwrap() {
                         "spotMeta" => json!({"universe": [], "tokens": []}),
                         "allPerpMetas" if failing.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -5440,12 +5460,13 @@ mod tests {
         client
             .http_client
             .set_base_info_url(format!("http://{address}/info"));
+        client.subscribe_instruments();
         client.on_instrument(buffered[0].clone());
         client.on_instrument(buffered[1].clone());
         let refreshed =
             create_instrument_from_def(&buffered_defs[0], UnixNanos::from(456)).unwrap();
         client.on_instrument(refreshed.clone());
-        if fail_initial {
+        if let Some(reason) = initial_error {
             let error = client
                 .ensure_instruments_initialized_async()
                 .await
@@ -5454,11 +5475,18 @@ mod tests {
                 error.to_string(),
                 "failed to request Hyperliquid instruments"
             );
+            assert!(format!("{error:#}").contains(reason));
             assert_eq!(
                 client.instruments_pending.borrow().as_ref().unwrap().len(),
                 3
             );
             assert!(client.ws_client.instruments_cache().is_empty());
+
+            if reject_metadata {
+                client.stop().unwrap();
+                client.subscribe_instruments();
+            }
+
             failing.store(false, std::sync::atomic::Ordering::Relaxed);
         }
 
@@ -5613,8 +5641,8 @@ mod tests {
         client.subscribe_instruments();
         publish_instrument(topic, &instrument);
         assert_eq!(
-            client.http_client.get_asset_index(other.symbol.as_str()),
-            Some(other.asset_index),
+            client.instruments_pending.borrow().as_deref(),
+            Some(std::slice::from_ref(&instrument)),
         );
     }
 
@@ -5820,8 +5848,8 @@ mod tests {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -5856,8 +5884,8 @@ mod tests {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -6156,8 +6184,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -7557,6 +7585,82 @@ mod tests {
         assert_eq!(ws_client.get_cloid_mapping(&cloid_for("O-HER-FILL")), None);
     }
 
+    #[rstest]
+    #[case::marker_before_split_fills(true)]
+    #[case::marker_after_split_fills(false)]
+    fn test_handle_execution_report_split_fill_identity(#[case] marker_first: bool) {
+        let ws_client = make_ws_client();
+        let http = make_http_client();
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let mut pending_cloids = FifoCache::new();
+        let cid = ClientOrderId::from("O-PROBE-1");
+        let cloid = cloid_for(cid.as_str());
+        state.register_context(test_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, VenueOrderId::from("111"));
+        ws_client.cache_cloid_mapping(cloid, cid);
+        assert_eq!(
+            http.get_or_generate_client_order_id_cloid(cid).to_hex(),
+            cloid.as_str()
+        );
+        let marker = make_status_report(Some(cid.as_str()), "111", OrderStatus::Filled);
+
+        let mut deliver = |report| {
+            handle_execution_report(
+                report,
+                &state,
+                &emitter,
+                &ws_client,
+                &http,
+                &mut pending_cloids,
+                UnixNanos::default(),
+            );
+        };
+
+        if marker_first {
+            deliver(ExecutionReport::Order(marker.clone()));
+        }
+
+        for (trade, size) in [("1", "0.00004"), ("2", "0.00006")] {
+            let resolved = ws_client
+                .get_cloid_mapping(&cloid)
+                .unwrap_or_else(|| ClientOrderId::from(cloid.as_str()));
+            let fill = make_fill_report_with_qty(
+                Some(resolved.as_str()),
+                "111",
+                trade,
+                Quantity::from(size),
+            );
+            deliver(ExecutionReport::Fill(fill));
+        }
+
+        if !marker_first {
+            deliver(ExecutionReport::Order(marker));
+        }
+
+        let events = drain_events(&mut rx);
+
+        let trades: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                    if fill.client_order_id == cid =>
+                {
+                    Some(fill.trade_id.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+
+        let ws = ws_client.get_cloid_mapping(&cloid);
+        let rest = http.cached_client_order_id_cloid(&cid);
+        assert_eq!(
+            (trades, ws, rest, state.filled_orders.contains(&cid)),
+            (vec!["1", "2"], None, None, true)
+        );
+    }
+
     /// GH-4270: when a status-only `FILLED` marker arrives before the
     /// replacement fill and the `ACCEPTED(new_voi)` is dropped, the fill itself
     /// promotes the binding (OrderUpdated then OrderFilled) and, being terminal
@@ -8197,8 +8301,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8227,8 +8331,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
@@ -8257,8 +8361,8 @@ mod tests {
             None,
             None,
             None,
-            Default::default(),
-            Default::default(),
+            UUID4::new(),
+            UnixNanos::default(),
         ))
     }
 
