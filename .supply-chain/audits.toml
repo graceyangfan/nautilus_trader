@@ -15,6 +15,13 @@ delta = "0.8.13 -> 0.8.14"
 importable = false
 notes = "Reviewed the published delta. Reverts reference specialization that broke borrowed string lookups. Reviewed the AES finalization, SIMD intrinsics, and build-time compiler and target-feature checks. The runtime dependency graph is unchanged."
 
+[[audits.ahash]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.8.14 -> 0.8.15"
+importable = false
+notes = "Reviewed the published fallback hashing changes, including slice-read bounds, wide multiplication, and target-feature guards for SIMD intrinsics. Dependency declarations and build script are unchanged. Fallback hash values change across versions."
+
 [[audits.aho-corasick]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -5235,6 +5242,12 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.2.17 -> 0.2.18"
 notes = "Includes unsized types in the generated Drop coherence check. Existing field projections stay the same."
+
+[[audits.pin-project-lite]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "0.2.18 -> 0.2.19"
+notes = "Reviewed the checksum-verified crates.io delta against the immutable upstream tag. Rejects replacement with PinnedDrop, mismatched destructor targets, handwritten Drop when PinnedDrop is disabled, and invalid !Unpin syntax. No build script or production dependency changes."
 
 [[audits.pin-utils]]
 who = "Nautech Systems <info@nautechsystems.io>"
