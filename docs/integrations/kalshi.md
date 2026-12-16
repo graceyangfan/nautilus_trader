@@ -65,6 +65,16 @@ The lower-level clients and provider are Rust components.
 
 The Rust and Python testers use `LiveNode` and the public factories. Both select the demo
 environment. Replace the example instrument constants with open demo markets before running them.
+
+The data testers cover these instrument checks:
+
+- For [scoped TC-D01](../developer_guide/spec_data_testing.md#tc-d01-request-instruments), the testers
+  request and log definitions for configured `instrument_ids` that match the
+  [bulk filters](#request-filters). A complete venue inventory can exceed the
+  [page budget](#pagination-and-archived-definitions).
+- For [TC-D03](../developer_guide/spec_data_testing.md#tc-d03-load-specific-instrument), the data
+  client loads each configured market by ID into the node's cache at startup.
+
 The execution testers bypass shared pre-trade risk on a dedicated demo node; see
 [Limit-order submission](#limit-order-submission) for this limitation.
 
@@ -131,7 +141,8 @@ limitation. *Not currently implemented* identifies an adapter limitation.
   Set `subaccount` to a value in `[0, 63]`; the default `0` selects the primary account.
   Direct membership does not use a futures commission merchant (FCM).
 - **Restricted keys**: Set `subaccount` to the key's locked subaccount. Requests naming another
-  subaccount fail. These keys use conservative Basic [token budgets](#token-budgets). See
+  subaccount fail. These keys can set `quota_tier_override` or use conservative Basic
+  [token budgets](#token-budgets) through automatic discovery. See
   [Kalshi subaccounts](https://docs.kalshi.com/getting_started/subaccounts).
 - **Shard resources**: Each shard has its own matching engine and collateral.
 - **Shard identity**: The market's `exchange_index` identifies its shard; the ticker does not. The
@@ -349,13 +360,33 @@ A nonempty starting `cursor` is rejected.
 
 ### Metadata refreshes
 
-The data client continues delivering WebSocket market data during periodic metadata scans. It starts
-the next scan one configured interval after the preceding full refresh completes.
+At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
+refreshes triggered before `Ready` before streaming begins.
 
-The client waits for REST at startup and after a new WebSocket generation, lifecycle subscription
-acknowledgment, lifecycle sequence gap, or selected lifecycle notification. The REST read finishes
-before the client processes subsequent books, quotes, or trades. A failed periodic scan or
-synchronous refresh stops the stream.
+After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
+synchronized order book updates continue flowing without blocking on REST. Published market status
+can lag while background recovery is in progress.
+
+- **Triggers and gap ordering**: Selected `market_lifecycle_v2` notifications trigger a background
+  refresh for that instrument; WebSocket generation changes, lifecycle subscription acknowledgments,
+  lifecycle sequence gaps, and the periodic refresh timer run full scans across selected markets.
+  During recovery, lifecycle frames for each market wait for fresh REST metadata and apply in
+  arrival order. Scheduled status updates also wait for current metadata. Later lifecycle frames
+  wait for REST verification triggered by earlier frames for the same market. A single read can
+  cover several queued frames.
+- **Coalescing**: REST reads for the same market coalesce across full scans, lifecycle
+  notifications, and settlement rechecks so at most one read is active per market (with at most one
+  queued follow-up read). Overlapping recovery triggers never interrupt an active full scan before it
+  reaches later markets; instead they coalesce into one follow-up scan once the current scan
+  finishes, resetting the periodic timer upon completion.
+- **Transient REST failures and retries**: Background refreshes log transient HTTP and transport
+  failures (such as recognized rate-limit responses, transient server errors, network failures,
+  timeouts, or exhausted retry budgets) and keep the affected market pending on bounded backoff
+  (`250 ms`, `500 ms`, `1 s`, `2 s`, capped at `5 s`). Full scans advance to later markets while
+  market data keeps flowing.
+- **Fatal metadata errors**: Non-transient HTTP response errors (such as `400` or `501`), decode
+  errors, rejected market admission, and conflicting final settlement data across scans, lifecycle
+  notifications, and settlement rechecks are treated as errors and stop the stream.
 
 ## Market data
 
@@ -508,7 +539,8 @@ Quiet markets do not trigger stale-feed recovery.
 - **Verification**: A `settled` notification triggers REST verification without replacing a prior
   `PostClose` status.
 - **Rechecks** run after 250 milliseconds, 500 milliseconds, 1 second, and 2 seconds while final
-  metadata is pending. The client logs failed rechecks and continues periodic scans.
+  metadata is pending. Earlier reads can confirm settlement without consuming a scheduled recheck.
+  The client retries transient failures with backoff, and permanent metadata errors stop the stream.
 - **Final evidence** applies the final status, result, and settlement fields even if the response
   carries older metadata. The client retains the newer remaining fields.
 - **Repeated final evidence** is deduplicated across explicit reconnects. Conflicting settlement
@@ -751,12 +783,14 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Chunking**: The client splits lists and selected-ID cancellations into chunks which fit the
   account's write capacity and endpoint cost.
 - **Per-child outcomes**: Responses correlate by child identity even when reordered. Missing,
-  duplicate, conflicting, or uncertain results retain those children for recovery.
+  duplicate, conflicting, or uncertain results retain those children for recovery. If a batch-create
+  request returns HTTP 429, the client rejects every child and releases its hold on receipt of the headers.
+  Other whole-request errors without per-child results can leave children unresolved.
 - **Later chunks**: If a chunk has an unresolved outcome or is not sent, later chunks are not sent.
-  Each chunk has at most one adapter-owned attempt.
+  A definitive HTTP 429 on batch create allows later chunks to proceed. Each chunk has at most one
+  adapter-owned attempt.
 - **Unsent later chunks**: Known unsent submissions receive `OrderRejected`; cancellations receive
-  `OrderCancelDenied`. A whole-request error without per-child results does not prove that every
-  child was rejected.
+  `OrderCancelDenied`.
 - **Cancel-all scope**: `cancel_all_orders` snapshots owned active orders matching trader, strategy,
   instrument, and optional side. It includes submitted orders awaiting venue IDs, never uses
   Kalshi's account-wide deletion endpoint, and does not add later orders.
@@ -1025,6 +1059,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+- During **cold startup**, recovery compares the balance for the configured subaccount and shard
+  with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
+  earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
+  timestamp because the venue timestamp cannot establish posting order within a second.
 - **Context errors**: `KALSHI_ORDER_CONTEXT_REQUIRED` identifies a filled order without sufficient
   cached context. `KALSHI_OPENING_CONTEXT_REQUIRED` identifies a nonzero position without opening
   authority. The adapter logs each code with its recovery action. Restore complete cached orders
@@ -1215,12 +1253,26 @@ cached orders. Keep clients active until their positions settle.
   tokens per second, capacity 200, cost 50 per request, and one balance request per second. Writes
   remain disabled until limits and costs load; restricted keys load Basic limits as described below.
 - **Restricted-key limits**: When `/account/limits` returns Kalshi's explicit subaccount-restriction
-  denial, the adapter uses Basic read and write limits: 200 and 100 tokens per second, respectively,
-  with one second of capacity and one balance request per second. Endpoint costs must still load
-  successfully.
+  denial during discovery, the adapter uses Basic read and write limits: 200 and 100 tokens per second, respectively,
+  with one second of capacity and one balance request per second, unless a configured tier
+  fallback applies (see below). Endpoint costs must still load successfully.
+- **Explicit tier**: For a key whose Predictions tier is known, set
+  `KalshiExecutionClientConfig(quota_tier_override="advanced")` (or `"basic"`).
+  Advanced read and write buckets each refill at 300 tokens per second and hold 900 tokens.
+  Basic reads refill at 200 and hold 600 tokens. Basic writes refill at 100 and hold 100.
+  Discovery always runs first: `/account/limits` is requested on every refresh, and the
+  configured tier applies only when discovery fails with a subaccount-restriction 403.
+  When discovery succeeds, the limits Kalshi reports are used instead, even if a tier is
+  configured. Endpoint costs, balance limits, and preemptive throttling still apply. Use
+  the tier granted to the account to avoid venue 429s: on the fallback path the configured
+  tier cannot be verified for a restricted key, so a tier above the account's actual tier
+  can still cause 429s. Transports sharing the quota owner use the same override. To
+  restore discovery-only behavior, clear the option and restart the process.
 - **Balance bucket**: Basic and Advanced tiers allow one balance read per second; higher known tiers
   allow five.
 - **Batch cost**: Cost scales per item, and the full chunk must fit before transmission.
+  For the Advanced tier, each batch create or cancel request can contain up to 30 orders. This cap
+  applies whether discovery reports the tier or the configured fallback supplies it.
 
 ### Shard and account budgets
 
@@ -1265,20 +1317,21 @@ cached orders. Keep clients active until their positions settle.
 
 ### Execution client configuration options
 
-| Option              | Default      | Description                                                                                 |
-| ------------------- | ------------ | ------------------------------------------------------------------------------------------- |
-| `environment`       | `Production` | Select production or demo endpoints and credential variables.                               |
-| `account_id`        | `KALSHI-001` | Nautilus account ID; use a distinct value for each subaccount and shard client.             |
-| `subaccount`        | `0`          | Direct subaccount in `[0, 63]`; must equal a restricted key's subaccount.                   |
-| `exchange_index`    | `0`          | Exchange shard for orders, reports, and collateral.                                         |
-| `api_key_id`        | `None`       | API key ID; must be paired with `private_key`.                                              |
-| `private_key`       | `None`       | PEM private-key text; must be paired with `api_key_id`.                                     |
-| `base_url_http`     | `None`       | Optional REST URL override.                                                                 |
-| `base_url_ws`       | `None`       | Optional WebSocket URL override.                                                            |
-| `proxy_url`         | `None`       | Optional explicit HTTP or HTTPS proxy.                                                      |
-| `http_timeout_secs` | `60`         | REST attempt timeout in seconds.                                                            |
-| `ws_timeout_secs`   | `30`         | WebSocket connection, subscription-restoration, bootstrap, and account-observation timeout. |
-| `transport_backend` | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                                      |
+| Option                | Default      | Description                                                                                                                                                                     |
+| --------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `environment`         | `Production` | Select production or demo endpoints and credential variables.                                                                                                                   |
+| `account_id`          | `KALSHI-001` | Nautilus account ID; use a distinct value for each subaccount and shard client.                                                                                                 |
+| `subaccount`          | `0`          | Direct subaccount in `[0, 63]`; must equal a restricted key's subaccount.                                                                                                       |
+| `exchange_index`      | `0`          | Exchange shard for orders, reports, and collateral.                                                                                                                             |
+| `quota_tier_override` | `None`       | Set `basic` or `advanced` as a fallback when `/account/limits` discovery fails with a subaccount-restriction 403. Discovery always runs first; `None` uses automatic discovery. |
+| `api_key_id`          | `None`       | API key ID; must be paired with `private_key`.                                                                                                                                  |
+| `private_key`         | `None`       | PEM private-key text; must be paired with `api_key_id`.                                                                                                                         |
+| `base_url_http`       | `None`       | Optional REST URL override.                                                                                                                                                     |
+| `base_url_ws`         | `None`       | Optional WebSocket URL override.                                                                                                                                                |
+| `proxy_url`           | `None`       | Optional explicit HTTP or HTTPS proxy.                                                                                                                                          |
+| `http_timeout_secs`   | `60`         | REST attempt timeout in seconds.                                                                                                                                                |
+| `ws_timeout_secs`     | `30`         | WebSocket connection, subscription-restoration, bootstrap, and account-observation timeout.                                                                                     |
+| `transport_backend`   | `Sockudo`    | Required WebSocket backend; `Tungstenite` is rejected.                                                                                                                          |
 
 ### Shared validation
 

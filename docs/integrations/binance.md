@@ -272,6 +272,19 @@ then warns and sends `GTC`, while Nautilus cancels the order at its local expiry
 | Bracket Orders     | -    | -            | -            | *Planned*. Currently denied at submission.  |
 | Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty` from `display_qty`.       |
 
+The adapter denies in-place trigger price changes locally and emits `OrderModifyDenied`.
+To change the trigger price, cancel the conditional order and wait for confirmation
+before submitting its replacement.
+
+Spot price and quantity changes cancel the active venue order before submitting a replacement.
+The replacement quantity is the requested total minus confirmed fills across all venue orders
+for the logical order, including fills during cancellation. A price-only change keeps the
+existing total quantity. After a confirmed cancel, the order closes as canceled if the remaining
+quantity is zero or the replacement is definitively rejected.
+
+Canceling or modifying a Spot OCO leg cancels the whole list. A modify submits any remaining
+quantity for the selected leg as a standalone order.
+
 ### Batch operations
 
 | Operation    | Spot | USDT Futures | Coin Futures | Notes                                   |
@@ -322,6 +335,10 @@ response. Retrying could create a duplicate order or apply a second amendment.
   `OrderModifyDenied`. A definitive venue rejection emits the matching rejection event.
 - An ambiguous transport result remains inflight and is resolved by the private stream or REST
   reconciliation. The adapter does not emit a false rejection while the venue outcome is unknown.
+- If the cancel result of a Spot modify is ambiguous, the adapter queries the original order.
+  A confirmed cancel closes the order without a replacement. If placement is ambiguous, the
+  adapter looks up the replacement by client order ID. The modification remains pending while
+  venue evidence is inconclusive.
 - A Futures algo cancel may fall back from the pre-trigger algo endpoint to the regular-order endpoint. This
   changes endpoint after the order triggers. It does not resend the same cancel to the same endpoint.
 - Strategy code must not resubmit a command while its result is ambiguous. Wait for reconciliation
@@ -438,6 +455,10 @@ formula does not account for contract size. Configure `default_taker_fee` on
 | Order status updates | ✓    | ✓            | ✓            | Real-time order state changes. |
 | Trade history        | ✓    | ✓            | ✓            | Execution and fill reports.    |
 
+When a Spot order query reports more filled quantity than the local order has recorded, the
+adapter fetches the venue trades. The trade records supply the trade IDs and commissions used for
+order and position accounting. Reconciliation waits for trade records before booking missing fills.
+
 #### Startup recovery
 
 Mass status combines open orders with available closed-order history for orders created within the
@@ -447,7 +468,7 @@ orders appear in the queried history.
 
 For instruments without open orders or saved state, select them through `load_ids` with `load_all=False`,
 the provider's `symbols` filter, or `external_order_instrument_ids`. Broad `bases`, `quotes`, and
-`contract_types` filters do not initiate catalog-wide history scans.
+`contract_types` filters alone do not add instruments to the startup history requests.
 
 History requests run sequentially per instrument. Long lookbacks, many instruments, or heavy order activity
 can exceed the node's default 30-second `timeout_reconciliation`. Use a bounded `reconciliation_lookback_mins`
@@ -714,8 +735,8 @@ historical unprefixed IDs. When an existing-order operation has a short-tag ID b
 ID, the adapter queries both its encoded form and the historical unprefixed form. If these identify
 separate orders, it rejects the operation as ambiguous.
 
-Modifications and cancellations use the recovered venue order ID. Spot cancel-replace retains the
-existing wire client order ID when replacing the same logical order, including orders submitted
+Modifications and cancellations use the recovered venue order ID. Spot replacements reuse the
+existing wire client order ID, including for orders submitted
 with a historical unprefixed ID. These lookups also apply when the mutation uses WebSocket transport.
 
 ### Decoding client order IDs
@@ -848,7 +869,9 @@ Synchronization starts at the first diff after a subscription or data WebSocket 
 1. The remaining diffs must continue from the snapshot. Otherwise another snapshot is requested.
 1. The snapshot is sent to the `DataEngine`, followed by the remaining buffered diffs. A buffered
    diff received before the snapshot takes the snapshot's `ts_init`, so replayed diffs never sort
-   before the snapshot.
+   before the snapshot. A Spot REST snapshot uses the first replayed diff's event time.
+   If no diff is replayed, the snapshot uses the latest buffered diff's event time when it
+   precedes local receipt time.
 1. Each later diff is validated against the previous one before it is sent.
 
 Each diff must continue from the snapshot or the previous diff:
@@ -1195,7 +1218,7 @@ disable polling entirely.
 On connect, the adapter caches statuses from exchange info without emitting events. On the first
 status subscription the data engine sends for an instrument, the client emits its cached status
 if available, even with polling disabled.
-Later polls and catalog refreshes emit status changes. If a tracked symbol disappears from exchange
+Later polls and instrument cache refreshes emit status changes. If a tracked symbol disappears from exchange
 info after delisting or contract expiry, the adapter emits `NotAvailableForTrading`.
 
 Status polling does not reload instrument definitions. The separate `update_instruments_interval_mins` task
@@ -1211,7 +1234,7 @@ In data and execution configs, replace `instrument_refresh_interval_secs` with
 `update_instruments_interval_mins`. Divide values that are multiples of 60 by 60. For other values,
 choose a whole-minute interval. Keep `0` to disable refresh.
 
-Catalog refreshes and status polls serialize their requests and snapshot updates so overlapping responses
+Instrument cache refreshes and status polls serialize their requests and snapshot updates so overlapping responses
 cannot overwrite newer statuses or duplicate `InstrumentStatus` events. Each task keeps its own polling interval.
 The adapter also orders subscription replay with these updates so a replay cannot publish an older cached status
 after a newer one.
@@ -1346,8 +1369,9 @@ the order-count buckets:
 | Spot                       | 1,200/minute   | 10/second, 100,000/day       |
 | Futures (USD-M and COIN-M) | 2,400/minute   | 300/10 seconds, 1,200/minute |
 
-The order-count buckets cover submit, OCO submit, batch submit, algo submit, Spot cancel-replace, and
-USD-M modify and batch modify. Cancellations and COIN-M modifications use the request bucket alone.
+The order-count buckets cover submit (including Spot replacement placement), OCO submit, batch
+submit, algo submit, and USD-M modify and batch modify. Cancellations and COIN-M modifications
+use the request bucket alone.
 Non-order authenticated requests, such as leverage and margin-type changes and listen-key keepalives,
 also use the request bucket alone. Mutations are rejected as `NotSent` when an applicable bucket is empty.
 Futures data and execution clients share the request bucket for matching configurations.
@@ -1381,6 +1405,8 @@ WebSocket requests do not use this REST cooldown.
 
 Submit, modify, and cancel commands blocked by a shared cooldown or local quota are classified as `NotSent`.
 The execution client emits the corresponding rejection event for single orders and tracked batch children.
+If the local REST cooldown or quota blocks Spot replacement placement after a confirmed cancel,
+the order closes as canceled.
 Cancel-all failures are logged without per-order rejection events. Check order status after a failed
 cancel-all. Blocked commands are not queued for later transmission or retried automatically.
 Preparatory order-identity reads also fail fast and do not retry.
@@ -1605,10 +1631,8 @@ only supported key type in a future version. See [Key types](#key-types).
 :::
 
 :::warning
-The `BINANCE_ED25519_*` and `BINANCE_*_ED25519_*` environment variables have been removed for Spot. A client
-that finds one logs an error and treats the credential as missing. For Futures they are deprecated, still
-honored with a warning, and will be removed in a future version. Rename them to `BINANCE_API_KEY` /
-`BINANCE_API_SECRET` (Ed25519 keys are now auto-detected).
+If you use `BINANCE_ED25519_*` or `BINANCE_*_ED25519_*`, rename them to the variables listed for your
+environment. Binance clients detect Ed25519 keys from the secret value.
 :::
 
 When the trading node starts, you receive confirmation of whether your

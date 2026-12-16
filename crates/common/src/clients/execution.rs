@@ -106,10 +106,15 @@ impl<T: 'static> ExecutionReportTask<T> {
 #[async_trait(?Send)]
 pub trait ExecutionClient {
     fn is_connected(&self) -> bool;
+
     fn client_id(&self) -> ClientId;
+
     fn account_id(&self) -> AccountId;
+
     fn venue(&self) -> Venue;
+
     fn oms_type(&self) -> OmsType;
+
     fn get_account(&self) -> Option<AccountAny>;
 
     /// Returns whether unacknowledged orders require venue evidence before local closure.
@@ -177,6 +182,17 @@ pub trait ExecutionClient {
     /// the instrument's exchange venue.
     fn handles_order_venue(&self, venue: Venue) -> bool {
         self.venue() == venue
+    }
+
+    /// Returns whether this client supports targeted order status queries for the instrument.
+    ///
+    /// Defaults to `true`. When `false`, periodic open-order checks skip missing-order retries
+    /// and targeted status queries for orders this client owns on the instrument. The node
+    /// still requests bulk reports.
+    ///
+    /// Overrides must match the instrument scope of [`Self::generate_order_status_report`].
+    fn supports_order_status_query(&self, _instrument_id: InstrumentId) -> bool {
+        true
     }
 
     /// Returns whether a bulk position status report request provides complete coverage for the
@@ -314,6 +330,7 @@ pub trait ExecutionClient {
         for modify in cmd.modifies {
             self.modify_order(modify)?;
         }
+
         Ok(())
     }
 
@@ -475,6 +492,21 @@ pub trait ExecutionClient {
         .await
     }
 
+    /// Generates startup mass status with the configured reconciliation instrument scope.
+    ///
+    /// An empty scope includes all instruments. By default, the client generates its usual
+    /// mass status and the execution manager applies the scope to the reports.
+    ///
+    /// # Errors
+    /// Returns an error if status generation fails.
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        _instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.generate_mass_status(lookback_mins).await
+    }
+
     /// Registers an external order for tracking by the execution client.
     ///
     /// This is called after reconciliation creates an external order, allowing the
@@ -584,6 +616,7 @@ pub async fn generate_mass_status<C: ExecutionClient + ?Sized>(
         ts_init,
         None,
     );
+
     mass_status.add_order_reports(order_reports);
     mass_status.add_fill_reports(fill_reports);
     mass_status.add_position_reports(position_reports);
@@ -853,6 +886,7 @@ mod tests {
             if self.fail_fill {
                 anyhow::bail!("sentinel fill report failure");
             }
+
             Ok(vec![test_fill_report()])
         }
 
@@ -924,6 +958,7 @@ mod tests {
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
         let order1 = ClientOrderId::from("O-DEFAULT-BATCH-001");
         let order2 = ClientOrderId::from("O-DEFAULT-BATCH-002");
+
         let command = BatchModifyOrders::new(
             TraderId::from("TRADER-001"),
             Some(ClientId::from("TEST")),

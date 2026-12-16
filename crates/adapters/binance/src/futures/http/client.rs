@@ -534,7 +534,9 @@ impl BinanceRawFuturesHttpClient {
 
         let encoded_batch = Self::percent_encode(&batch_json);
         let keys = self.rate_limit_keys(&method, path, "", use_order_quota);
-        self.backoff
+
+        if !self
+            .backoff
             .admit(
                 &self.client,
                 keys,
@@ -542,7 +544,10 @@ impl BinanceRawFuturesHttpClient {
                 method == Method::GET && self.command_order_quota.is_none(),
             )
             .await
-            .map_err(|()| BinanceFuturesHttpError::RateLimitBlocked)?;
+            .map_err(|e| BinanceFuturesHttpError::ValidationError(e.to_string()))?
+        {
+            return Err(BinanceFuturesHttpError::RateLimitBlocked);
+        }
 
         let timestamp = Timestamp::now().as_millisecond();
         let mut query = format!("batchOrders={encoded_batch}&timestamp={timestamp}");
@@ -701,7 +706,9 @@ impl BinanceRawFuturesHttpClient {
         };
 
         let keys = self.rate_limit_keys(&method, path, &query, use_order_quota);
-        self.backoff
+
+        if !self
+            .backoff
             .admit(
                 &self.client,
                 keys,
@@ -709,7 +716,10 @@ impl BinanceRawFuturesHttpClient {
                 method == Method::GET && self.command_order_quota.is_none(),
             )
             .await
-            .map_err(|()| BinanceFuturesHttpError::RateLimitBlocked)?;
+            .map_err(|e| BinanceFuturesHttpError::ValidationError(e.to_string()))?
+        {
+            return Err(BinanceFuturesHttpError::RateLimitBlocked);
+        }
 
         if let Some(permit) = permit {
             permit.commit();
@@ -2074,7 +2084,7 @@ impl BinanceFuturesHttpClient {
         self.inner.has_credentials()
     }
 
-    /// Replaces the raw instrument metadata after a complete catalog fetch.
+    /// Replaces the raw instrument cache after a complete fetch.
     fn replace_instruments(
         &self,
         instruments: Vec<(Ustr, BinanceFuturesInstrument)>,
@@ -2084,21 +2094,21 @@ impl BinanceFuturesHttpClient {
             instrument.precisions()?;
             if instrument.symbol() != symbol {
                 return Err(BinanceFuturesHttpError::ValidationError(format!(
-                    "Binance Futures catalog key {symbol} does not match instrument symbol {}",
+                    "Binance Futures instrument cache key {symbol} does not match symbol {}",
                     instrument.symbol()
                 )));
             }
             let expected_id = format_instrument_id(&symbol, self.product_type);
             if instrument.id() != expected_id {
                 return Err(BinanceFuturesHttpError::ValidationError(format!(
-                    "Binance Futures catalog instrument ID {} does not match expected ID {expected_id}",
+                    "Binance Futures instrument ID {} does not match expected ID {expected_id}",
                     instrument.id()
                 )));
             }
 
             if snapshot.insert(symbol, instrument).is_some() {
                 return Err(BinanceFuturesHttpError::ValidationError(format!(
-                    "Duplicate Binance Futures catalog symbol {symbol}"
+                    "Duplicate Binance Futures instrument symbol {symbol}"
                 )));
             }
         }
@@ -2276,7 +2286,7 @@ impl BinanceFuturesHttpClient {
             .await
     }
 
-    /// Fetches, selects, and parses the configured instrument catalog.
+    /// Fetches exchange metadata and parses instruments selected by the provider configuration.
     ///
     /// Non-trading symbols are skipped with a debug log unless explicitly
     /// selected via `load_ids` or the `symbols` filter.
@@ -2286,7 +2296,7 @@ impl BinanceFuturesHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if configuration or the catalog request is invalid.
+    /// Returns an error if the configuration or instrument request is invalid.
     pub async fn request_instruments_with_config(
         &self,
         config: &BinanceInstrumentProviderConfig,

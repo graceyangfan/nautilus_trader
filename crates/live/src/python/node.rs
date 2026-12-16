@@ -54,12 +54,9 @@ use nautilus_core::{
     UUID4,
     python::{to_pyruntime_err, to_pyvalue_err},
 };
-use nautilus_model::{
-    enums::OmsType,
-    identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId},
-};
+use nautilus_model::identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId};
 use nautilus_portfolio::{config::PortfolioConfig, python::PyPortfolio};
-use nautilus_system::get_global_pyo3_registry;
+use nautilus_system::{get_global_pyo3_registry, python::registration::extract_strategy_oms_type};
 #[cfg(feature = "examples")]
 use nautilus_testkit::{DataTester, DataTesterConfig, ExecTester, ExecTesterConfig};
 #[cfg(feature = "examples")]
@@ -102,8 +99,8 @@ use crate::{
 /// remainder of a hosted run. Every method then fails with a clear error rather than aliasing the
 /// node the run future is driving. Capture `cache`, `portfolio`, and `handle` before starting a
 /// hosted run; each is an independent handle that stays usable while the node runs.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[derive(Debug)]
 pub struct PyLiveNode {
     // Drop Python clients while the Rust node still owns the process slot
@@ -156,8 +153,8 @@ impl PyLiveNode {
 ///
 /// Stays valid for the node's whole lifetime, including while a hosted run owns the node, and is
 /// safe to call from any thread or from a signal handler.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[derive(Clone, Debug)]
 pub struct PyLiveNodeHandle {
     inner: LiveNodeHandle,
@@ -1276,7 +1273,7 @@ impl PyLiveNode {
     ///   contains a requested claim.
     /// - The strategy configures one or more external order instrument IDs and the cache is already
     ///   borrowed.
-    /// - The strategy configures an OMS type override and the execution engine is already borrowed.
+    /// - The strategy's OMS override needs updating and the cache is already borrowed.
     #[allow(
         unsafe_code,
         reason = "Required for Python strategy component registration"
@@ -1301,40 +1298,36 @@ impl PyLiveNode {
             .prepare_python_strategy_instance(&strategy)
             .map_err(to_pyruntime_err)?;
 
-        let (external_order_instrument_ids, oms_type) = Python::attach(
-            |py| -> anyhow::Result<(Option<Vec<InstrumentId>>, Option<OmsType>)> {
-                let bound = strategy.bind(py);
-                let config_obj = bound
-                    .getattr("config")
-                    .ok()
-                    .filter(|config| !config.is_none());
+        let (external_order_instrument_ids, oms_type) = Python::attach(|py| -> anyhow::Result<_> {
+            let bound = strategy.bind(py);
+            let config_obj = bound
+                .getattr_opt("config")?
+                .filter(|config| !config.is_none());
 
-                let mut py_strategy_ref = bound
-                    .extract::<PyRefMut<PyStrategy>>()
-                    .map_err(Into::<PyErr>::into)
-                    .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
+            let mut py_strategy_ref = bound
+                .extract::<PyRefMut<PyStrategy>>()
+                .map_err(Into::<PyErr>::into)
+                .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
 
-                if let Some(config_obj) = config_obj.as_ref()
-                    && let Some(claims) =
-                        extract_external_order_instrument_ids_config_attr(config_obj)?
-                {
-                    py_strategy_ref.set_external_order_instrument_ids(Some(claims));
-                }
+            if let Some(config_obj) = config_obj.as_ref()
+                && let Some(claims) = extract_external_order_instrument_ids_config_attr(config_obj)?
+            {
+                py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
+            }
 
-                let claims = py_strategy_ref.external_order_instrument_ids();
-                let oms_type = config_obj
-                    .as_ref()
-                    .and_then(|cfg| cfg.getattr("oms_type").ok())
-                    .filter(|value| !value.is_none())
-                    .and_then(|value| value.extract::<OmsType>().ok());
+            let claims = py_strategy_ref.external_order_instrument_ids()?;
+            drop(py_strategy_ref);
+            let oms_type = config_obj
+                .as_ref()
+                .map_or(Ok(None), extract_strategy_oms_type)?;
 
-                Ok((claims, oms_type))
-            },
-        )
+            Ok((claims, oms_type))
+        })
         .map_err(to_pyruntime_err)?;
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.node_mut()?
                 .register_external_order_claims(strategy_id, claims)
@@ -1346,7 +1339,7 @@ impl PyLiveNode {
             .kernel_mut()
             .trader
             .borrow_mut()
-            .commit_python_strategy_instance(&strategy);
+            .commit_python_strategy_instance_with_oms_type(&strategy, oms_type);
 
         if let Err(commit_error) = commit_result {
             if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
@@ -1362,14 +1355,6 @@ impl PyLiveNode {
             return Err(to_pyruntime_err(commit_error));
         }
 
-        if let Some(oms_type) = oms_type {
-            self.node_mut()?
-                .kernel()
-                .exec_engine
-                .borrow_mut()
-                .register_oms_type(strategy_id, oms_type);
-        }
-
         log::info!("Registered Python strategy {strategy_id}");
         Ok(())
     }
@@ -1378,10 +1363,11 @@ impl PyLiveNode {
     #[expect(clippy::needless_pass_by_value)]
     fn py_add_strategy_from_config(
         &self,
-        _py: Python,
+        py: Python,
         config: ImportableStrategyConfig,
     ) -> PyResult<()> {
-        self.node_mut()?.add_python_strategy_from_config(&config)
+        let strategy = self.node_mut()?.import_python_strategy(&config)?;
+        self.py_add_strategy(strategy.bind(py))
     }
 
     /// Adds an execution algorithm to the trader.
@@ -1435,7 +1421,7 @@ impl PyLiveNode {
             .kernel_mut()
             .trader
             .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm, &exec_algorithm)
+            .add_py_execution_algorithm_instance(py_exec_algorithm)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
@@ -1536,63 +1522,21 @@ impl LiveNode {
     /// Requires an initialized Python interpreter with the strategy and configuration
     /// modules on its import path.
     ///
-    /// # Panics
-    ///
-    /// Panics if Python has not been initialized.
-    ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The node is not idle.
     /// - The strategy or configuration path is invalid.
     /// - Python import, construction, or registration fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Python has not been initialized.
     pub fn add_python_strategy_from_config(
         &mut self,
         config: &ImportableStrategyConfig,
     ) -> PyResult<()> {
-        if self.state() != NodeState::Idle {
-            return Err(to_pyruntime_err(
-                "Cannot add strategy while node is running, add strategies before running the node",
-            ));
-        }
-
-        log::debug!("`add_strategy_from_config` with: {config:?}");
-
-        // Extract module and class name from strategy_path
-        let parts: Vec<&str> = config.strategy_path.split(':').collect();
-        if parts.len() != 2 {
-            return Err(to_pyvalue_err(
-                "strategy_path must be in format 'module.path:ClassName'",
-            ));
-        }
-
-        let (module_name, class_name) = (parts[0], parts[1]);
-
-        log::info!("Importing strategy from module: {module_name} class: {class_name}");
-
-        // Phase 1: Create the Python strategy, then prepare it for registration so the strategy ID,
-        // order ID tag, and logging flags are sourced from the same config as the instance path
-        let python_strategy = Python::attach(|py| -> anyhow::Result<Py<PyAny>> {
-            let strategy_module = py
-                .import(module_name)
-                .map_err(|e| anyhow::anyhow!("Failed to import module {module_name}: {e}"))?;
-            let strategy_class = strategy_module
-                .getattr(class_name)
-                .map_err(|e| anyhow::anyhow!("Failed to get class {class_name}: {e}"))?;
-
-            let config_instance = create_config_instance(py, &config.config_path, &config.config)?;
-            let python_strategy = if let Some(config_obj) = config_instance {
-                strategy_class.call1((config_obj,))?
-            } else {
-                strategy_class.call0()?
-            };
-
-            log::debug!("Created Python strategy instance: {python_strategy:?}");
-
-            Ok(python_strategy.unbind())
-        })
-        .map_err(to_pyruntime_err)?;
-
+        let python_strategy = self.import_python_strategy(config)?;
         let strategy_id = self
             .kernel_mut()
             .trader
@@ -1615,7 +1559,7 @@ impl LiveNode {
             if let Some(config_obj) = config_obj.as_ref()
                 && let Some(claims) = extract_external_order_instrument_ids_config_attr(config_obj)?
             {
-                py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
             }
 
             Ok(())
@@ -1631,12 +1575,13 @@ impl LiveNode {
                     .map_err(Into::<PyErr>::into)
                     .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
 
-                Ok(py_strategy_ref.external_order_instrument_ids())
+                Ok(py_strategy_ref.external_order_instrument_ids()?)
             })
             .map_err(to_pyruntime_err)?;
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.register_external_order_claims(strategy_id, claims)
                 .map_err(to_pyruntime_err)?;
@@ -1664,6 +1609,47 @@ impl LiveNode {
 
         log::info!("Registered Python strategy {strategy_id}");
         Ok(())
+    }
+
+    fn import_python_strategy(&self, config: &ImportableStrategyConfig) -> PyResult<Py<PyAny>> {
+        if self.state() != NodeState::Idle {
+            return Err(to_pyruntime_err(
+                "Cannot add strategy while node is running, add strategies before running the node",
+            ));
+        }
+
+        log::debug!("`add_strategy_from_config` with: {config:?}");
+
+        let parts: Vec<&str> = config.strategy_path.split(':').collect();
+        if parts.len() != 2 {
+            return Err(to_pyvalue_err(
+                "strategy_path must be in format 'module.path:ClassName'",
+            ));
+        }
+
+        let (module_name, class_name) = (parts[0], parts[1]);
+        log::info!("Importing strategy from module: {module_name} class: {class_name}");
+
+        Python::attach(|py| -> anyhow::Result<_> {
+            let strategy_module = py
+                .import(module_name)
+                .map_err(|e| anyhow::anyhow!("Failed to import module {module_name}: {e}"))?;
+            let strategy_class = strategy_module
+                .getattr(class_name)
+                .map_err(|e| anyhow::anyhow!("Failed to get class {class_name}: {e}"))?;
+
+            let config_instance = create_config_instance(py, &config.config_path, &config.config)?;
+            let python_strategy = if let Some(config_obj) = config_instance {
+                strategy_class.call1((config_obj,))?
+            } else {
+                strategy_class.call0()?
+            };
+
+            log::debug!("Created Python strategy instance: {python_strategy:?}");
+
+            Ok(python_strategy.unbind())
+        })
+        .map_err(to_pyruntime_err)
     }
 
     // panics-doc-ok
@@ -1709,7 +1695,7 @@ impl LiveNode {
             self.kernel_mut()
                 .trader
                 .borrow_mut()
-                .add_py_execution_algorithm_instance(py_execution_algorithm, &python_exec_algorithm)
+                .add_py_execution_algorithm_instance(py_execution_algorithm)
                 .map_err(to_pyruntime_err)?
         } else {
             // Phase 2: Register the DataActor-backed algorithm through the trader's single Python
@@ -1902,7 +1888,7 @@ fn prepare_python_exec_algorithm(
         }
 
         py_exec_algorithm_ref.set_python_instance(algorithm)?;
-        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id().inner());
+        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id()?.inner());
 
         return Ok((Some(py_exec_algorithm_ref.clone()), actor_id));
     }
@@ -1915,21 +1901,21 @@ fn prepare_python_exec_algorithm(
     // Extract ID from config: prefer exec_algorithm_id, fall back to actor_id
     if let Some(config_obj) = config {
         if let Some(actor_id) = extract_exec_algorithm_actor_id(config_obj)? {
-            py_data_actor_ref.set_actor_id(actor_id);
+            py_data_actor_ref.set_actor_id(actor_id)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_events") {
-            py_data_actor_ref.set_log_events(val);
+            py_data_actor_ref.set_log_events(val)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_commands") {
-            py_data_actor_ref.set_log_commands(val);
+            py_data_actor_ref.set_log_commands(val)?;
         }
     }
 
     py_data_actor_ref.set_python_instance(algorithm)?;
 
-    let actor_id = py_data_actor_ref.actor_id();
+    let actor_id = py_data_actor_ref.actor_id()?;
 
     Ok((None, actor_id))
 }
@@ -2211,8 +2197,8 @@ fn register_data_tester(node: &mut LiveNode, config: &Bound<'_, PyAny>) -> PyRes
 
 /// Python wrapper for `LiveNodeBuilder` that uses interior mutability
 /// to work around PyO3's shared ownership model.
-#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 pub struct PyLiveNodeBuilder {
     clients: PythonClients,
     state: Rc<Cell<PyLiveNodeBuilderState>>,
@@ -2781,7 +2767,7 @@ mod tests {
     use async_trait::async_trait;
     use indexmap::IndexMap;
     use nautilus_common::{
-        actor::DataActor,
+        actor::{DataActor, registry::try_get_actor_unchecked},
         cache::{
             CacheConfig, CacheView,
             database::{CacheDatabaseAdapter, CacheDatabaseFactory},
@@ -2801,8 +2787,10 @@ mod tests {
             MessagingSwitchboard, get_message_bus,
         },
         python::{
-            actor::PyDataActor, cache::get_global_cache_database_factory_registry,
-            msgbus::get_global_msgbus_factory_registry, wrappers::get_python_wrapper,
+            actor::{PyDataActor, PyDataActorInner},
+            cache::get_global_cache_database_factory_registry,
+            msgbus::get_global_msgbus_factory_registry,
+            wrappers::get_python_wrapper,
         },
         runner::{TradingCommandMessage, get_trading_cmd_sender},
         testing::{wait_until, wait_until_async},
@@ -2820,10 +2808,16 @@ mod tests {
         orders::{Order, OrderTestBuilder},
         types::{Price, Quantity},
     };
-    use nautilus_testkit::cache::{TestCacheDatabase, TestCacheDatabaseControl};
+    use nautilus_testkit::{
+        cache::{TestCacheDatabase, TestCacheDatabaseControl},
+        components::StateStrategy,
+    };
     use nautilus_trading::{
         ImportableExecutionAlgorithmConfig, ImportableStrategyConfig, nautilus_strategy,
-        python::{algorithm::PyExecutionAlgorithm, strategy::PyStrategy},
+        python::{
+            algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
+            strategy::PyStrategy,
+        },
         strategy::{StrategyConfig, StrategyCore},
     };
     use parking_lot::Mutex;
@@ -3676,12 +3670,7 @@ primary = KeyboardInterrupt("run failed")
 
     struct VenueLessDataClient {
         client_id: ClientId,
-    }
-
-    impl VenueLessDataClient {
-        fn new(client_id: ClientId) -> Self {
-            Self { client_id }
-        }
+        implicit_default: bool,
     }
 
     #[async_trait(?Send)]
@@ -3692,6 +3681,10 @@ primary = KeyboardInterrupt("run failed")
 
         fn venue(&self) -> Option<Venue> {
             None
+        }
+
+        fn allows_implicit_default_routing(&self) -> bool {
+            self.implicit_default
         }
 
         fn start(&mut self) -> anyhow::Result<()> {
@@ -3728,7 +3721,9 @@ primary = KeyboardInterrupt("run failed")
     }
 
     #[derive(Debug)]
-    struct VenueLessDataClientFactory;
+    struct VenueLessDataClientFactory {
+        implicit_default: bool,
+    }
 
     impl DataClientFactory for VenueLessDataClientFactory {
         fn create(
@@ -3738,7 +3733,10 @@ primary = KeyboardInterrupt("run failed")
             _cache: CacheView,
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
-            Ok(Box::new(VenueLessDataClient::new(ClientId::from(name))))
+            Ok(Box::new(VenueLessDataClient {
+                client_id: ClientId::from(name),
+                implicit_default: self.implicit_default,
+            }))
         }
 
         fn name(&self) -> &'static str {
@@ -3758,7 +3756,9 @@ primary = KeyboardInterrupt("run failed")
         _py: Python<'_>,
         _factory: Py<pyo3::PyAny>,
     ) -> pyo3::PyResult<Box<dyn DataClientFactory>> {
-        Ok(Box::new(VenueLessDataClientFactory))
+        Ok(Box::new(VenueLessDataClientFactory {
+            implicit_default: true,
+        }))
     }
 
     #[expect(
@@ -4182,8 +4182,17 @@ class LiveTimerStrategy(Strategy):
     fn install_claim_strategy_module(py: Python<'_>, module_name: &str) {
         let module = PyModule::new(py, module_name).expect("test module should create");
         module
+            .setattr("DataActor", py.get_type::<PyDataActor>())
+            .expect("DataActor type should bind");
+        module
             .setattr("Strategy", py.get_type::<PyStrategy>())
             .expect("Strategy type should bind");
+        module
+            .setattr("StrategyConfig", py.get_type::<StrategyConfig>())
+            .expect("StrategyConfig type should bind");
+        module
+            .setattr("OmsType", py.get_type::<OmsType>())
+            .expect("OmsType type should bind");
 
         let code = CString::new(
             "
@@ -4203,6 +4212,49 @@ class ClaimsConfig:
 class ClaimsStrategy(Strategy):
     def __init__(self, config):
         super().__init__(config)
+
+oms_test_node = None
+
+class OmsConfig(StrategyConfig):
+    def __new__(cls, strategy_id, oms_type=None):
+        return super().__new__(
+            cls,
+            strategy_id=strategy_id,
+            oms_type=OmsType(oms_type) if oms_type is not None else None,
+        )
+
+    @property
+    def oms_type(self):
+        if oms_test_node is not None:
+            oms_test_node.environment
+        return super().oms_type
+
+class OmsProbeActor(DataActor):
+    pass
+
+class InspectingOmsConfig:
+    def __init__(self, strategy_id, node):
+        self.strategy_id = strategy_id
+        self.node = node
+
+    @property
+    def oms_type(self):
+        self.node.environment
+        self.node.add_actor(OmsProbeActor())
+        return OmsType.HEDGING
+
+class InvalidOmsConfig:
+    def __init__(self, strategy_id, error):
+        self.strategy_id = strategy_id
+        self.error = error
+
+    @property
+    def oms_type(self):
+        if self.error == 'getter':
+            raise RuntimeError('Cannot read OMS mode')
+        if self.error == 'type':
+            return 'HEDGING'
+        return None
 ",
         )
         .expect("python test code should be valid CString");
@@ -4218,6 +4270,30 @@ class ClaimsStrategy(Strategy):
         sys_modules
             .set_item(module_name, module)
             .expect("test strategy module should register");
+    }
+
+    fn importable_oms_strategy_config(
+        module_name: &str,
+        strategy_id: StrategyId,
+        oms_type: Option<OmsType>,
+    ) -> ImportableStrategyConfig {
+        let mut config = HashMap::from([(
+            "strategy_id".to_string(),
+            serde_json::json!(strategy_id.to_string()),
+        )]);
+
+        if let Some(oms_type) = oms_type {
+            config.insert(
+                "oms_type".to_string(),
+                serde_json::json!(oms_type.to_string()),
+            );
+        }
+
+        ImportableStrategyConfig {
+            strategy_path: format!("{module_name}:ClaimsStrategy"),
+            config_path: format!("{module_name}:OmsConfig"),
+            config,
+        }
     }
 
     #[derive(Debug)]
@@ -4730,50 +4806,63 @@ class ClaimsStrategy(Strategy):
     }
 
     #[rstest]
-    fn test_build_routes_venue_less_data_client_with_venue_routing() {
+    #[case::implicit_default(true, false, "IB")]
+    #[case::implicit_and_explicit_default(true, true, "IB")]
+    #[case::different_default(false, false, "DEFAULT")]
+    #[case::same_default(false, true, "IB")]
+    fn test_build_routes_venue_less_data_client(
+        #[case] implicit_default: bool,
+        #[case] ib_is_default: bool,
+        #[case] expected_default: &str,
+    ) {
         Python::initialize();
 
         let routing = RoutingConfig::builder()
+            .default(ib_is_default)
             .venues(vec!["IBIS".to_string()])
             .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
+        let builder = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
             .with_timeout_connection_secs(1)
             .add_data_client_with_routing(
                 Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
+                Box::new(VenueLessDataClientFactory { implicit_default }),
                 Box::new(TestDataClientConfig),
                 routing,
             )
-            .unwrap()
-            .build();
+            .unwrap();
 
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
-    }
+        let builder = if implicit_default || ib_is_default {
+            builder
+        } else {
+            builder
+                .add_data_client_with_routing(
+                    Some("DEFAULT".to_string()),
+                    Box::new(VenueLessDataClientFactory {
+                        implicit_default: false,
+                    }),
+                    Box::new(TestDataClientConfig),
+                    RoutingConfig::builder().default(true).build(),
+                )
+                .unwrap()
+        };
 
-    #[rstest]
-    fn test_build_routes_venue_less_data_client_with_default_and_venues() {
-        Python::initialize();
+        let node = builder.build().unwrap();
+        let mut engine = node.kernel().data_engine.borrow_mut();
 
-        let routing = RoutingConfig::builder()
-            .default(true)
-            .venues(vec!["IBIS".to_string()])
-            .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
-            .unwrap()
-            .with_reconciliation(false)
-            .with_timeout_connection_secs(1)
-            .add_data_client_with_routing(
-                Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
-                Box::new(TestDataClientConfig),
-                routing,
-            )
-            .unwrap()
-            .build();
-
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("IBIS")))
+                .map(|client| client.client_id),
+            Some(ClientId::from("IB")),
+        );
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("UNMAPPED")))
+                .map(|client| client.client_id),
+            Some(ClientId::from(expected_default)),
+        );
     }
 
     #[rstest]
@@ -4982,8 +5071,8 @@ class ClaimsStrategy(Strategy):
             node.py_add_actor(&actor).expect("actor should register");
 
             let actor = actor.extract::<PyRef<PyDataActor>>().unwrap();
-            assert_eq!(actor.actor_id(), actor_id);
-            assert!(actor.is_registered());
+            assert_eq!(actor.actor_id().unwrap(), actor_id);
+            assert!(actor.is_registered().unwrap());
         });
 
         assert_eq!(
@@ -5023,7 +5112,7 @@ class ClaimsStrategy(Strategy):
                 error.to_string(),
                 "RuntimeError: Cannot add actor while node is running, add actors before running the node"
             );
-            assert!(!actor.is_registered());
+            assert!(!actor.is_registered().unwrap());
         });
 
         assert!(
@@ -5120,6 +5209,247 @@ class ClaimsStrategy(Strategy):
     }
 
     #[rstest]
+    #[case::netting(Some(OmsType::Netting), OmsType::Hedging, OmsType::Netting, false)]
+    #[case::hedging(Some(OmsType::Hedging), OmsType::Netting, OmsType::Hedging, false)]
+    #[case::unspecified(Some(OmsType::Unspecified), OmsType::Hedging, OmsType::Hedging, false)]
+    #[case::omitted(None, OmsType::Hedging, OmsType::Hedging, false)]
+    #[case::read_node(Some(OmsType::Netting), OmsType::Hedging, OmsType::Netting, true)]
+    fn test_add_strategy_from_config_resolves_oms_type(
+        #[case] oms_type: Option<OmsType>,
+        #[case] client_oms_type: OmsType,
+        #[case] expected: OmsType,
+        #[case] inspect_node: bool,
+    ) {
+        Python::initialize();
+
+        let module_name = if inspect_node {
+            "test_live_node_add_strategy_from_config_oms_type_read_node"
+        } else {
+            "test_live_node_add_strategy_from_config_oms_type"
+        };
+
+        Python::attach(|py| install_claim_strategy_module(py, module_name));
+        let node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .build()
+            .map(PyLiveNode::new)
+            .unwrap();
+
+        let client_id = ClientId::from("STUB");
+
+        let client = StubExecutionClient::new(
+            client_id,
+            AccountId::from("TEST-ACCOUNT"),
+            Venue::from("SIM"),
+            client_oms_type,
+            None,
+        );
+
+        node.node()
+            .unwrap()
+            .kernel()
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+
+        let strategy_id = StrategyId::from("OMS-001");
+        let importable = importable_oms_strategy_config(module_name, strategy_id, oms_type);
+        let cache = node.node().unwrap().kernel().cache.clone();
+        Python::attach(|py| {
+            let node = Py::new(py, node).unwrap();
+            let module = py.import(module_name).unwrap();
+            if inspect_node {
+                module.setattr("oms_test_node", node.bind(py)).unwrap();
+            }
+
+            let result = node.borrow(py).py_add_strategy_from_config(py, importable);
+            module.setattr("oms_test_node", py.None()).unwrap();
+            result.unwrap();
+        });
+
+        assert_eq!(
+            cache
+                .borrow()
+                .resolve_oms_type(strategy_id, Some(client_id)),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::python(false, None)]
+    #[case::native(true, None)]
+    #[case::matching_override(false, Some(OmsType::Hedging))]
+    fn test_add_strategy_from_config_oms_override_lasts_until_replacement(
+        #[case] native: bool,
+        #[case] replacement_oms_type: Option<OmsType>,
+    ) {
+        Python::initialize();
+
+        let module_name = "test_live_node_oms_override_replacement";
+        Python::attach(|py| install_claim_strategy_module(py, module_name));
+        let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .build()
+            .unwrap();
+
+        let strategy_id = StrategyId::from("OMS-001");
+
+        let importable =
+            importable_oms_strategy_config(module_name, strategy_id, Some(OmsType::Hedging));
+
+        let cache = node.kernel().cache.clone();
+
+        node.add_python_strategy_from_config(&importable).unwrap();
+        node.kernel()
+            .trader
+            .borrow_mut()
+            .remove_strategy(&strategy_id)
+            .unwrap();
+
+        assert_eq!(
+            cache.borrow().resolve_oms_type(strategy_id, None),
+            OmsType::Hedging
+        );
+
+        let cache_borrow = replacement_oms_type.is_some().then(|| cache.borrow());
+
+        if native {
+            let (_, control) = TestCacheDatabaseControl::create();
+            let strategy = StateStrategy::new(strategy_id, control, IndexMap::new());
+            node.add_strategy(strategy).unwrap();
+        } else {
+            let importable =
+                importable_oms_strategy_config(module_name, strategy_id, replacement_oms_type);
+            node.add_python_strategy_from_config(&importable).unwrap();
+        }
+
+        assert_eq!(
+            cache.borrow().strategy_oms_type(strategy_id),
+            replacement_oms_type
+        );
+        assert_eq!(
+            cache
+                .borrow()
+                .resolve_oms_type_with_fallback(strategy_id, || OmsType::Hedging),
+            OmsType::Hedging,
+        );
+        drop(cache_borrow);
+    }
+
+    #[rstest]
+    #[case::getter("getter", "Cannot read OMS mode")]
+    #[case::type_error("type", "TypeError")]
+    fn test_add_strategy_invalid_oms_preserves_retired_override(
+        #[case] config_error: &str,
+        #[case] expected_error: &str,
+    ) {
+        Python::initialize();
+
+        let module_name = "test_live_node_invalid_oms_replacement";
+        Python::attach(|py| install_claim_strategy_module(py, module_name));
+        let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .build()
+            .unwrap();
+
+        let strategy_id = StrategyId::from("OMS-001");
+        let original =
+            importable_oms_strategy_config(module_name, strategy_id, Some(OmsType::Netting));
+        node.add_python_strategy_from_config(&original).unwrap();
+
+        let trader = node.kernel().trader.clone();
+        let cache = node.kernel().cache.clone();
+        trader.borrow_mut().remove_strategy(&strategy_id).unwrap();
+        let node = PyLiveNode::new(node);
+
+        Python::attach(|py| {
+            let module = py.import(module_name).unwrap();
+            let config = module
+                .getattr("InvalidOmsConfig")
+                .unwrap()
+                .call1((strategy_id, config_error))
+                .unwrap();
+            let strategy = module
+                .getattr("ClaimsStrategy")
+                .unwrap()
+                .call1((&config,))
+                .unwrap();
+
+            let error = node.py_add_strategy(&strategy).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
+            assert_eq!(trader.borrow().strategy_ids(), []);
+            assert_eq!(
+                cache.borrow().strategy_oms_type(strategy_id),
+                Some(OmsType::Netting)
+            );
+
+            config.setattr("error", py.None()).unwrap();
+            node.py_add_strategy(&strategy).unwrap();
+        });
+
+        assert_eq!(trader.borrow().strategy_ids(), [strategy_id]);
+        assert_eq!(cache.borrow().strategy_oms_type(strategy_id), None);
+    }
+
+    #[rstest]
+    #[case::cache_override(true, Some(OmsType::Hedging), false)]
+    #[case::cache_fallback(true, None, true)]
+    #[case::exec_engine_override(false, Some(OmsType::Hedging), true)]
+    #[case::exec_engine_fallback(false, None, true)]
+    fn test_add_strategy_from_config_oms_borrows(
+        #[case] borrow_cache: bool,
+        #[case] oms_type: Option<OmsType>,
+        #[case] succeeds: bool,
+    ) {
+        Python::initialize();
+
+        let module_name = "test_live_node_add_strategy_from_config_oms_borrows";
+        Python::attach(|py| install_claim_strategy_module(py, module_name));
+        let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .build()
+            .unwrap();
+
+        let strategy_id = StrategyId::from("OMS-001");
+
+        let importable = importable_oms_strategy_config(module_name, strategy_id, oms_type);
+
+        let cache = node.kernel().cache.clone();
+        let exec_engine = node.kernel().exec_engine.clone();
+        let cache_borrow = borrow_cache.then(|| cache.borrow());
+        let exec_engine_borrow = (!borrow_cache).then(|| exec_engine.borrow());
+
+        let result = node.add_python_strategy_from_config(&importable);
+        drop((cache_borrow, exec_engine_borrow));
+
+        if succeeds {
+            result.unwrap();
+            assert_eq!(node.kernel().trader.borrow().strategy_ids(), [strategy_id]);
+            assert_eq!(
+                cache.borrow().resolve_oms_type(strategy_id, None),
+                oms_type.unwrap_or(OmsType::Netting)
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Cannot register OMS type")
+            );
+            assert_eq!(
+                node.kernel().trader.borrow().strategy_ids(),
+                Vec::<StrategyId>::new(),
+            );
+            assert_eq!(cache.borrow().strategy_oms_types().len(), 0);
+        }
+    }
+
+    #[rstest]
     #[case::rust_native(true, "NativeAlgorithm")]
     #[case::python_native(false, "NativeAlgorithm")]
     #[case::rust_actor(true, "ActorAlgorithm")]
@@ -5166,15 +5496,20 @@ class ClaimsStrategy(Strategy):
         register().unwrap();
         let error = register().unwrap_err();
 
-        let flags = Python::attach(|py| {
-            let wrapper = get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+        let flags = Python::attach(|_py| {
+            // The registration retains the wrapper under the algorithm ID
+            get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+
             if class == "NativeAlgorithm" {
-                let algorithm = wrapper.extract::<PyRef<PyExecutionAlgorithm>>(py).unwrap();
+                let algorithm =
+                    try_get_actor_unchecked::<PyExecutionAlgorithmInner>(&"HOST-ALGO".into())
+                        .unwrap();
                 let config = DataActor::config(&*algorithm);
                 (config.log_events, config.log_commands)
             } else {
-                let actor = wrapper.extract::<PyRef<PyDataActor>>(py).unwrap();
-                let config = &actor.config;
+                let actor =
+                    try_get_actor_unchecked::<PyDataActorInner>(&"HOST-ALGO".into()).unwrap();
+                let config = DataActor::config(&*actor);
                 (config.log_events, config.log_commands)
             }
         });
@@ -5699,6 +6034,81 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
     }
 
     #[rstest]
+    #[case::cache_retry(false)]
+    #[case::read_node(true)]
+    fn test_add_strategy_constructed_instance_preserves_oms_config(#[case] inspect_node: bool) {
+        Python::initialize();
+
+        let module_name = "test_live_node_instance_oms_config";
+        Python::attach(|py| install_claim_strategy_module(py, module_name));
+        let node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+            .unwrap()
+            .with_reconciliation(false)
+            .build()
+            .map(PyLiveNode::new)
+            .unwrap();
+        let strategy_id = StrategyId::from("OMS-001");
+        let cache = node.node().unwrap().kernel().cache.clone();
+
+        Python::attach(|py| {
+            let node = Py::new(py, node).unwrap();
+            let module = py.import(module_name).unwrap();
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("strategy_id", strategy_id).unwrap();
+            let class = if inspect_node {
+                kwargs.set_item("node", node.bind(py)).unwrap();
+                "InspectingOmsConfig"
+            } else {
+                kwargs.set_item("oms_type", OmsType::Hedging).unwrap();
+                "ClaimsConfig"
+            };
+
+            let config = module
+                .getattr(class)
+                .unwrap()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let strategy = module
+                .getattr("ClaimsStrategy")
+                .unwrap()
+                .call1((&config,))
+                .unwrap();
+
+            if !inspect_node {
+                let cache_borrow = cache.borrow();
+                let error = node.borrow(py).py_add_strategy(&strategy).unwrap_err();
+                assert!(error.to_string().contains("Cannot register OMS type"));
+                assert_eq!(cache_borrow.strategy_oms_type(strategy_id), None);
+            }
+
+            let result = node.borrow(py).py_add_strategy(&strategy);
+            if inspect_node {
+                config.setattr("node", py.None()).unwrap();
+            }
+
+            result.unwrap();
+
+            if inspect_node {
+                assert_eq!(
+                    node.borrow(py)
+                        .node()
+                        .unwrap()
+                        .kernel()
+                        .trader
+                        .borrow()
+                        .actor_ids(),
+                    [ActorId::from("OmsProbeActor")]
+                );
+            }
+        });
+
+        assert_eq!(
+            cache.borrow().strategy_oms_type(strategy_id),
+            Some(OmsType::Hedging)
+        );
+    }
+
+    #[rstest]
     fn test_add_strategy_constructed_python_instance_claim_conflict_does_not_register() {
         Python::initialize();
 
@@ -5768,7 +6178,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = conflicting_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });
@@ -5869,7 +6280,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = duplicate_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });

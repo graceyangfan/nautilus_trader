@@ -221,15 +221,15 @@ pub enum HyperliquidOrderType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -260,15 +260,15 @@ pub enum HyperliquidTpSl {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
@@ -336,15 +336,15 @@ impl From<OrderType> for HyperliquidConditionalOrderType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -490,11 +490,7 @@ pub enum HyperliquidRejectCode {
 
 impl HyperliquidRejectCode {
     /// Parse reject code from Hyperliquid API error message.
-    pub fn from_api_error(error_message: &str) -> Self {
-        Self::from_error_string_internal(error_message)
-    }
-
-    fn from_error_string_internal(error: &str) -> Self {
+    pub fn from_api_error(error: &str) -> Self {
         // Normalize: trim whitespace and convert to lowercase for robust matching
         let normalized = error.trim().to_lowercase();
 
@@ -565,18 +561,6 @@ impl HyperliquidRejectCode {
                 Self::Unknown(error.to_string())
             }
         }
-    }
-
-    /// Parses reject code from error string.
-    ///
-    /// **Deprecated**: This method uses substring matching which is fragile and not robust.
-    /// Use `from_api_error()` instead, which provides a migration path for structured error handling.
-    #[deprecated(
-        since = "0.50.0",
-        note = "String parsing is fragile; use HyperliquidRejectCode::from_api_error() instead"
-    )]
-    pub fn from_error_string(error: &str) -> Self {
-        Self::from_error_string_internal(error)
     }
 }
 
@@ -1036,15 +1020,15 @@ pub enum HyperliquidLeverageType {
 )]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         module = "nautilus_trader.adapters.hyperliquid",
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 #[serde(rename_all = "UPPERCASE")]
 #[strum(serialize_all = "UPPERCASE")]
@@ -1113,6 +1097,10 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
 #[strum(ascii_case_insensitive, serialize_all = "lowercase")]
 #[cfg_attr(
     feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
+)]
+#[cfg_attr(
+    feature = "python",
     pyo3::pyclass(
         eq,
         eq_int,
@@ -1120,10 +1108,6 @@ fn is_outcome_wire_symbol(symbol: &str) -> bool {
         from_py_object,
         rename_all = "SCREAMING_SNAKE_CASE",
     )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.hyperliquid")
 )]
 pub enum HyperliquidEnvironment {
     /// Mainnet trading environment.
@@ -1306,40 +1290,6 @@ mod tests {
             HyperliquidLiquidityFlag::from(false),
             HyperliquidLiquidityFlag::Maker
         );
-    }
-
-    #[rstest]
-    #[allow(deprecated)]
-    fn test_reject_code_from_error_string() {
-        let test_cases = [
-            (
-                "Price must be divisible by tick size.",
-                HyperliquidRejectCode::Tick,
-            ),
-            (
-                "Order must have minimum value of $10.",
-                HyperliquidRejectCode::MinTradeNtl,
-            ),
-            (
-                "Insufficient margin to place order.",
-                HyperliquidRejectCode::PerpMargin,
-            ),
-            (
-                "Post only order would have immediately matched, bbo was 1.23",
-                HyperliquidRejectCode::BadAloPx,
-            ),
-            (
-                "Some unknown error",
-                HyperliquidRejectCode::Unknown("Some unknown error".to_string()),
-            ),
-        ];
-
-        for (error_str, expected_code) in test_cases {
-            assert_eq!(
-                HyperliquidRejectCode::from_error_string(error_str),
-                expected_code
-            );
-        }
     }
 
     #[rstest]

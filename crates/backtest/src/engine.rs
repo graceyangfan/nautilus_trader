@@ -14,11 +14,19 @@
 // -------------------------------------------------------------------------------------------------
 
 //! The core `BacktestEngine` for backtesting on historical data.
+//!
+//! Streaming backtests settle worker-backed catalog reads before dispatching the next data
+//! command or advancing simulated time. The backtest runner sets one wall-clock deadline per
+//! command and waits for worker replies on synchronous channels. The data engine processes each
+//! reply synchronously and defers paging until the runner checks the deadline.
 
+#[cfg(feature = "streaming")]
+use std::time::{Duration, Instant};
 use std::{
     any::Any,
-    cell::RefCell,
-    fmt::Debug,
+    cell::{Cell, RefCell},
+    fmt::{Debug, Display},
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
     sync::Arc,
 };
@@ -26,8 +34,10 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use indexmap::IndexMap;
 use nautilus_analysis::{PortfolioStatistics, analyzer::PortfolioAnalyzer};
+#[cfg(feature = "streaming")]
+use nautilus_common::runner::drain_data_cmd_queue_with;
 use nautilus_common::{
-    actor::{self, CallbackDispatchError, DataActor, DataActorNative},
+    actor::{self, CallbackDispatchError, DataActor, DataActorNative, QueuedCallbackScope},
     cache::Cache,
     clients::ExecutionClient,
     clock::{Clock, VirtualClock},
@@ -38,6 +48,7 @@ use nautilus_common::{
         logging_clock_set_realtime_mode, logging_clock_set_static_mode,
         logging_clock_set_static_time,
     },
+    msgbus::{self, MessagingSwitchboard},
     runner::{
         SyncDataCommandSender, SyncTradingCommandSender, clear_command_queues,
         data_cmd_queue_is_empty, drain_data_cmd_queue, drain_trading_cmd_queue,
@@ -59,13 +70,15 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     position::Position,
 };
+#[cfg(feature = "streaming")]
+use nautilus_persistence::catalog::worker::CatalogReadTimeout;
 use nautilus_portfolio::portfolio::is_snapshot_timer;
 #[cfg(feature = "python")]
 use nautilus_system::trader::Trader;
 use nautilus_system::{config::NautilusKernelConfig, kernel::NautilusKernel};
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
-    strategy::{Strategy, StrategyNative},
+    strategy::{MarketExitStopErrors, Strategy, StrategyNative},
 };
 
 use crate::{
@@ -82,6 +95,10 @@ use crate::{
 };
 
 const CALLBACK_DRAIN_BUDGET: usize = 1024;
+const SKIPPED_PRECISION_MISMATCH: &str = "execution.skipped_precision_mismatch";
+const SHUTDOWN_REASON: &str = "shutdown.reason";
+#[cfg(feature = "streaming")]
+const CATALOG_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Core backtesting engine for running event-driven strategy backtests on historical data.
 ///
@@ -102,6 +119,8 @@ pub struct BacktestEngine {
     accumulator: TimeEventAccumulator,
     run_config_id: Option<String>,
     run_id: Option<UUID4>,
+    #[cfg(feature = "streaming")]
+    replay_mode: ReplayMode,
     venues: IndexMap<Venue, Rc<RefCell<SimulatedExchange>>>,
     exec_clients: Vec<BacktestExecutionClient>,
     initial_instruments: Option<AHashMap<InstrumentId, InitialInstrument>>,
@@ -117,6 +136,7 @@ pub struct BacktestEngine {
     sorted: bool,
     iteration: usize,
     force_stop: bool,
+    panicked: bool,
     last_ns: UnixNanos,
     last_module_ns: Option<UnixNanos>,
     last_liquidation_ns: Option<UnixNanos>,
@@ -125,13 +145,9 @@ pub struct BacktestEngine {
     run_finished: Option<UnixNanos>,
     backtest_start: Option<UnixNanos>,
     backtest_end: Option<UnixNanos>,
+    precision_skip_warned: Cell<bool>,
     funding_error: Option<String>,
-    liquidation_error: Option<String>,
-}
-
-struct InitialInstrument {
-    definition: InstrumentAny,
-    venue_registered: bool,
+    terminal_error: Option<TerminalRunError>,
 }
 
 impl Debug for BacktestEngine {
@@ -179,6 +195,8 @@ impl BacktestEngine {
             accumulator: TimeEventAccumulator::new(),
             run_config_id: None,
             run_id: None,
+            #[cfg(feature = "streaming")]
+            replay_mode: ReplayMode::OneShot,
             venues: IndexMap::new(),
             exec_clients: Vec::new(),
             initial_instruments: None,
@@ -194,6 +212,7 @@ impl BacktestEngine {
             sorted: true,
             iteration: 0,
             force_stop: false,
+            panicked: false,
             last_ns: UnixNanos::default(),
             last_module_ns: None,
             last_liquidation_ns: None,
@@ -202,8 +221,9 @@ impl BacktestEngine {
             run_finished: None,
             backtest_start: None,
             backtest_end: None,
+            precision_skip_warned: Cell::new(false),
             funding_error: None,
-            liquidation_error: None,
+            terminal_error: None,
         })
     }
 
@@ -264,6 +284,13 @@ impl BacktestEngine {
     #[must_use]
     pub const fn run_finished(&self) -> Option<UnixNanos> {
         self.run_finished
+    }
+
+    pub(crate) const fn catalog_read_timed_out(&self) -> bool {
+        matches!(
+            self.terminal_error,
+            Some(TerminalRunError::CatalogRead(_) | TerminalRunError::CatalogOutputSeal(_))
+        )
     }
 
     /// Returns the last backtest range start, if any.
@@ -651,27 +678,11 @@ impl BacktestEngine {
     ///
     /// Returns an error if the strategy is already registered or the trader is in an invalid
     /// state for strategy registration.
-    pub fn add_strategy<T>(&mut self, mut strategy: T) -> anyhow::Result<()>
+    pub fn add_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
-        let strategy_id = self
-            .kernel
-            .trader
-            .borrow()
-            .prepare_strategy_for_registration(&mut strategy)?;
-        let oms_type = StrategyNative::strategy_core(&strategy).config.oms_type;
-
-        self.kernel.trader.borrow_mut().add_strategy(strategy)?;
-
-        if let Some(oms_type) = oms_type {
-            self.kernel
-                .exec_engine
-                .borrow_mut()
-                .register_oms_type(strategy_id, oms_type);
-        }
-
-        Ok(())
+        self.kernel.trader.borrow_mut().add_strategy(strategy)
     }
 
     /// Adds the given strategies to the backtest engine. Stops at the first error.
@@ -740,17 +751,56 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if the backtest encounters an unrecoverable state.
+    /// Returns an error if the backtest encounters an unrecoverable state or a trader component
+    /// fails to stop. A managed stop failure ends a streaming run and triggers finalization.
     /// Callback dispatch failures abort the run and stop the trader and engines, including when
     /// a failure is already latched before entry. An account rejecting a fill's balance update,
     /// such as a cash balance going negative without borrowing, also aborts the run.
-    /// Unsupported liquidation precision aborts the run and requires a reset.
+    /// Unsupported liquidation precision and a catalog read timeout abort the run and require a
+    /// reset. If a native panic escapes replay or finalization, the engine discards pending
+    /// callbacks and propagates the panic. Later calls to `run` or `end` return an error until a
+    /// successful reset.
     pub fn run(
         &mut self,
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
         run_config_id: Option<String>,
         streaming: bool,
+    ) -> anyhow::Result<()> {
+        self.with_queued_callbacks(|engine, stop_errors| {
+            engine.run_batch(start, end, run_config_id, streaming, stop_errors)
+        })
+    }
+
+    fn with_queued_callbacks(
+        &mut self,
+        operation: impl FnOnce(&mut Self, &MarketExitStopErrors) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        if self.panicked {
+            return Err(CallbackDispatchError::RuntimeUnwound.into());
+        }
+
+        let _delivery = QueuedCallbackScope::enter();
+        let stop_errors = MarketExitStopErrors::enter();
+        match catch_unwind(AssertUnwindSafe(|| operation(self, &stop_errors))) {
+            Ok(result) => stop_errors.finish(result),
+            Err(panic) => {
+                self.panicked = true;
+                logging_clock_set_realtime_mode();
+                actor::fail_callback_runtime();
+                self.discard_run_work();
+                resume_unwind(panic);
+            }
+        }
+    }
+
+    fn run_batch(
+        &mut self,
+        start: Option<UnixNanos>,
+        end: Option<UnixNanos>,
+        run_config_id: Option<String>,
+        streaming: bool,
+        stop_errors: &MarketExitStopErrors,
     ) -> anyhow::Result<()> {
         if let Some(error) = actor::callback_failure() {
             self.abort_run();
@@ -761,7 +811,7 @@ impl BacktestEngine {
             anyhow::bail!("{error}");
         }
 
-        if let Some(error) = &self.liquidation_error {
+        if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
 
@@ -774,10 +824,13 @@ impl BacktestEngine {
 
         if let Err(e) = self.run_impl(start, end, run_config_id, streaming) {
             let callback_error = actor::callback_failure();
-            if callback_error.is_some()
+
+            if is_catalog_read_timeout(&e) {
+                self.abort_catalog_read(&e);
+            } else if callback_error.is_some()
                 || e.is::<CallbackDispatchError>()
                 || self.funding_error.is_some()
-                || self.liquidation_error.is_some()
+                || self.terminal_error.is_some()
                 || self.kernel.portfolio.borrow().balance_error().is_some()
                 || self
                     .venues
@@ -785,6 +838,8 @@ impl BacktestEngine {
                     .any(|exchange| exchange.borrow().has_callback_error())
             {
                 self.abort_run();
+            } else {
+                return Err(self.settle_replay_error(e, stop_errors));
             }
             return Err(match callback_error {
                 Some(callback_error) if !e.is::<CallbackDispatchError>() => {
@@ -795,14 +850,14 @@ impl BacktestEngine {
             });
         }
 
-        // Finalize on non-streaming runs, or when a shutdown was triggered
-        // at any point during the run (including the trailing settle, module,
-        // and flush callbacks that execute after the main data loop) so the
-        // trader and engines actually stop.
-        // Streaming batches retain commands deferred by other instruments,
-        // and end() performs the unrestricted drain after all batches are loaded.
-        if !streaming || self.force_stop || self.kernel.is_shutdown_requested() {
-            self.end()?;
+        // Streaming batches retain deferred commands until finalization. A shutdown request
+        // or managed stop failure ends replay and drains those commands before returning.
+        if !streaming
+            || self.force_stop
+            || self.kernel.is_shutdown_requested()
+            || stop_errors.has_errors()
+        {
+            self.finish_run()?;
         }
 
         Ok(())
@@ -820,6 +875,16 @@ impl BacktestEngine {
         let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());
         let end_ns = end.unwrap_or_else(|| self.ts_last_data.unwrap_or(start_ns));
         anyhow::ensure!(start_ns <= end_ns, "start was > end");
+
+        #[cfg(feature = "streaming")]
+        {
+            self.replay_mode = if streaming {
+                ReplayMode::Streaming
+            } else {
+                ReplayMode::OneShot
+            };
+        }
+
         self.end_ns = end_ns;
         self.last_ns = start_ns;
         self.last_module_ns = None;
@@ -831,6 +896,7 @@ impl BacktestEngine {
 
             if self.kernel.is_event_store_replay() {
                 self.log_pre_run();
+                Self::drain_callbacks()?;
                 return Ok(());
             }
 
@@ -839,7 +905,12 @@ impl BacktestEngine {
 
         self.log_run();
         self.replay_data(start_ns, end_ns, streaming)?;
-        self.finish_replay(end_ns, streaming)
+        self.finish_replay(end_ns, streaming)?;
+        if streaming {
+            Self::drain_callbacks()?;
+        }
+
+        Ok(())
     }
 
     fn validate_run_data(&self) -> anyhow::Result<()> {
@@ -956,7 +1027,7 @@ impl BacktestEngine {
         // Drain on_start data subscriptions so aggregators subscribe before the first data
         // point, else internal aggregation drops the first tick. Trading/exec stay queued
         loop {
-            drain_data_cmd_queue();
+            self.drain_data_commands()?;
             let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
             if data_cmd_queue_is_empty() && !callbacks_pending {
                 break;
@@ -1078,6 +1149,9 @@ impl BacktestEngine {
 
         self.data_iterator.advance();
 
+        // Deliver the row's callbacks before queued commands and venue settlement
+        Self::drain_callbacks()?;
+
         // Drain deferred commands, then process exchange queues
         self.drain_command_queues()?;
         self.settle_venues(ts_init, settlement_scope)?;
@@ -1186,17 +1260,28 @@ impl BacktestEngine {
     fn abort_run(&mut self) {
         self.force_stop = true;
         self.accumulator.clear();
+        let failed_before_stop = actor::callback_failure().is_some();
         self.kernel.stop_trader();
+
+        // A stop hook can latch a failure after another strategy has already deferred its stop
+        if let Some(failure) = actor::callback_failure() {
+            if !failed_before_stop {
+                log::error!("Callback dispatch failed while aborting backtest: {failure}");
+            }
+
+            if self.kernel.trader.borrow().is_stopped()
+                && let Err(e) = self.kernel.trader.borrow_mut().stop_components()
+            {
+                log::error!("Failed to stop components while aborting backtest: {e}");
+            }
+        }
+
         self.kernel.data_engine.borrow_mut().stop();
         self.kernel.risk_engine.borrow_mut().stop();
         self.kernel.exec_engine.borrow_mut().stop();
-        clear_command_queues();
+        self.discard_run_work();
 
-        if let Err(e) = actor::clear_callbacks() {
-            log::error!("Failed to clear callback dispatch while aborting backtest: {e}");
-        }
-
-        if self.liquidation_error.is_some()
+        if matches!(self.terminal_error, Some(TerminalRunError::Liquidation(_)))
             && let Err(e) = self.kernel.close_streaming_writer()
         {
             log::error!("Failed to seal streaming output after liquidation error: {e}");
@@ -1207,33 +1292,109 @@ impl BacktestEngine {
         logging_clock_set_realtime_mode();
     }
 
+    fn abort_catalog_read(&mut self, error: &anyhow::Error) {
+        self.terminal_error = Some(TerminalRunError::CatalogRead(error.to_string()));
+
+        for strategy_id in self.running_strategy_ids() {
+            if let Err(e) = stop_component(&strategy_id.inner()) {
+                log::error!("Failed to stop strategy {strategy_id} after catalog timeout: {e}");
+            }
+        }
+
+        self.abort_run();
+    }
+
+    #[cfg_attr(
+        not(feature = "streaming"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "Discard also resets replay mode when streaming is enabled"
+        )
+    )]
+    fn discard_run_work(&mut self) {
+        #[cfg(feature = "streaming")]
+        self.cancel_catalog_reads();
+        clear_command_queues();
+
+        // Order events buffered by the aborted run must not reach a later settlement
+        for client in &self.exec_clients {
+            client.discard_queued_events();
+        }
+
+        if let Err(e) = actor::clear_callbacks() {
+            log::error!("Failed to clear callback dispatch while discarding backtest work: {e}");
+        }
+    }
+
     /// Manually ends the backtest.
     ///
     /// # Errors
     ///
-    /// Returns an error if callback dispatch or ownership cleanup fails, an account rejects a
-    /// fill's balance update, collecting component state fails, the cache backing reports a DeFi
-    /// currency integrity error, a simulation module cannot produce its diagnostics, or a value
-    /// used in liquidation or portfolio analysis exceeds the supported float precision. Callback
-    /// errors, balance rejections, and unsupported liquidation precision trigger abort cleanup.
+    /// Returns an error if a trader component fails to stop, callback dispatch or ownership
+    /// cleanup fails, an account rejects a fill's balance update, collecting component state
+    /// fails, the cache backing reports a DeFi currency integrity error, a simulation module
+    /// cannot produce its diagnostics, or a value used in liquidation or portfolio analysis
+    /// exceeds the supported float precision. Callback errors and balance rejections trigger
+    /// abort cleanup. Unsupported liquidation precision and a catalog read timeout also
+    /// require a reset.
     pub fn end(&mut self) -> anyhow::Result<()> {
-        if let Some(error) = &self.liquidation_error {
+        self.with_queued_callbacks(|engine, _| engine.finish_run())
+    }
+
+    fn finish_run(&mut self) -> anyhow::Result<()> {
+        if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
 
-        let result = self.end_impl();
-        if let Err(e) = &result
-            && (e.is::<CallbackDispatchError>()
-                || self.liquidation_error.is_some()
+        self.end_impl().map_err(|e| {
+            if is_catalog_read_timeout(&e) {
+                self.abort_catalog_read(&e);
+                e
+            } else if e.is::<CallbackDispatchError>()
+                || self.terminal_error.is_some()
                 || self.kernel.portfolio.borrow().balance_error().is_some()
                 || self
                     .venues
                     .values()
-                    .any(|exchange| exchange.borrow().has_callback_error()))
-        {
+                    .any(|exchange| exchange.borrow().has_callback_error())
+            {
+                self.abort_run();
+                e
+            } else {
+                self.settle_error_callbacks(e)
+            }
+        })
+    }
+
+    fn settle_error_callbacks(&mut self, error: anyhow::Error) -> anyhow::Error {
+        if let Err(dispatch_error) = Self::drain_callbacks() {
             self.abort_run();
+            let message = format!("Callback dispatch failed: {dispatch_error}; {error:#}");
+            return error.context(message);
         }
-        result
+
+        error
+    }
+
+    fn settle_replay_error(
+        &mut self,
+        error: anyhow::Error,
+        stop_errors: &MarketExitStopErrors,
+    ) -> anyhow::Error {
+        let error = self.settle_error_callbacks(error);
+        if self.run_finished.is_some() || !stop_errors.has_errors() {
+            return error;
+        }
+
+        self.force_stop = true;
+
+        if let Err(finalization_error) = self.finish_run() {
+            let message =
+                format!("{error:#}\nBacktest finalization failed: {finalization_error:#}");
+            return error.context(message);
+        }
+
+        error
     }
 
     fn end_impl(&mut self) -> anyhow::Result<()> {
@@ -1277,7 +1438,7 @@ impl BacktestEngine {
         let mut ts_now = self.kernel.clock.borrow().timestamp_ns();
         self.settle_venues(ts_now, SettlementScope::All)?;
 
-        self.kernel.stop_trader();
+        let stop_result = self.kernel.try_stop_trader();
 
         // Settle residual on_stop commands before stopping engines. Venue modules are
         // not re-run; process_modules is once per timestamp.
@@ -1310,9 +1471,18 @@ impl BacktestEngine {
             .venues
             .values()
             .try_for_each(|exchange| exchange.borrow().log_diagnostics());
+        let callback_result = callback_result.and_then(|()| self.drain_command_queues());
+
+        // Leave output sealing to reset after a catalog timeout
+        if callback_result.as_ref().is_err_and(is_catalog_read_timeout) {
+            return callback_result;
+        }
+
         self.kernel.portfolio.borrow_mut().finalize_equity_curve();
 
         // Stop engines
+        #[cfg(feature = "streaming")]
+        self.cancel_catalog_reads();
         self.kernel.data_engine.borrow_mut().stop();
         self.kernel.risk_engine.borrow_mut().stop();
         self.kernel.exec_engine.borrow_mut().stop();
@@ -1331,7 +1501,7 @@ impl BacktestEngine {
         save_result?;
         diagnostics_result?;
         streaming_result?;
-        analysis_result
+        analysis_result.and(stop_result)
     }
 
     /// Returns registered strategies whose state resolves to `Running` after the end sequence.
@@ -1364,13 +1534,19 @@ impl BacktestEngine {
     /// # Errors
     ///
     /// Returns an error if ending the run, stopping a strategy, restoring instruments, resetting
-    /// a venue or trader, reopening the streaming writer, or clearing callback ownership fails.
+    /// a venue or trader, closing or reopening the streaming writer, or clearing callback
+    /// ownership fails.
     ///
     /// Release any outstanding clock or order factory borrow and retry. If framework component
     /// state cannot be cleared, component reset hooks are skipped. A failing hook leaves its
-    /// component in `Resetting`.
+    /// component in `Resetting`. If sealing streaming output fails during reset after a catalog
+    /// timeout, create a new engine to replay.
     pub fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("Resetting");
+
+        if let Some(TerminalRunError::CatalogOutputSeal(error)) = &self.terminal_error {
+            anyhow::bail!("{error}");
+        }
 
         drop(
             self.kernel
@@ -1379,7 +1555,18 @@ impl BacktestEngine {
                 .map_err(|e| anyhow::anyhow!("Cannot reset kernel clock: {e}"))?,
         );
         self.kernel.trader.borrow().check_backtest_reset()?;
+
+        if self.catalog_read_timed_out()
+            && let Err(e) = self.kernel.close_streaming_writer()
+        {
+            let message = format!("{e}. Create a new backtest engine to replay");
+            self.terminal_error = Some(TerminalRunError::CatalogOutputSeal(message.clone()));
+            anyhow::bail!(message);
+        }
+
         let mut result = self.stop_for_reset();
+        #[cfg(feature = "streaming")]
+        self.cancel_catalog_reads();
 
         // Stop and reset engines
         self.kernel.data_engine.borrow_mut().stop();
@@ -1411,11 +1598,7 @@ impl BacktestEngine {
         self.kernel.clock.borrow_mut().reset();
         self.kernel.reset_run_state();
 
-        let trader_reset = {
-            let mut trader = self.kernel.trader.borrow_mut();
-            trader.reset_backtest_state().and_then(|()| trader.reset())
-        };
-
+        let trader_reset = self.kernel.trader.borrow_mut().reset_backtest();
         if let Err(e) = &trader_reset {
             log::error!("Error resetting trader: {e:?}");
         }
@@ -1430,8 +1613,8 @@ impl BacktestEngine {
         self.run_finished = None;
         self.backtest_start = None;
         self.backtest_end = None;
+        self.precision_skip_warned.set(false);
         self.funding_error = None;
-        self.liquidation_error = None;
         self.iteration = 0;
         self.force_stop = false;
         self.last_ns = UnixNanos::default();
@@ -1445,16 +1628,31 @@ impl BacktestEngine {
         // Reset all iterator cursors to beginning (data persists)
         self.data_iterator.reset_all_cursors();
 
-        // `end` closed the streaming writer, so the next run needs it open again
         result = result.and(self.kernel.reopen_streaming_writer());
         clear_command_queues();
         result = result.and(actor::clear_callbacks().map_err(Into::into));
 
         log::info!("Reset");
+
+        if result.is_ok() {
+            self.terminal_error = None;
+            self.panicked = false;
+        }
+
         result
     }
 
     fn stop_for_reset(&mut self) -> anyhow::Result<()> {
+        if self.panicked {
+            let result = self.stop_panicked_trader();
+
+            for clock in self.collect_all_clocks().iter() {
+                clock.borrow_mut().cancel_timers();
+            }
+
+            return result;
+        }
+
         let mut result = Ok(());
         if self.kernel.trader.borrow().is_running() {
             result = self.end();
@@ -1509,6 +1707,14 @@ impl BacktestEngine {
         }
 
         result
+    }
+
+    fn stop_panicked_trader(&mut self) -> anyhow::Result<()> {
+        actor::fail_callback_runtime();
+        let stop_result = self.kernel.stop_trader_after_start_failure();
+        // Cancel managed exits and stop components that an interrupted or deferred stop left running
+        let residual_result = self.kernel.trader.borrow_mut().stop_components();
+        stop_result.and(residual_result)
     }
 
     /// Sort the engine's internal data stream by timestamp.
@@ -1569,6 +1775,13 @@ impl BacktestEngine {
         self.replay_observer = None;
         self.clear_data();
         self.accumulator.clear();
+
+        if self.panicked
+            && let Err(e) = self.stop_panicked_trader()
+        {
+            log::error!("Failed to stop remaining backtest components during disposal: {e}");
+        }
+
         self.kernel.dispose();
         clear_command_queues();
 
@@ -1662,14 +1875,18 @@ impl BacktestEngine {
     ///
     /// # Errors
     ///
-    /// Returns an error if liquidation failed or observable state cannot be projected into the
-    /// canonical schema.
+    /// Returns an error if liquidation failed, a catalog read timed out, or observable state
+    /// cannot be projected into the canonical schema.
     pub fn get_canonical_result(&self) -> anyhow::Result<CanonicalBacktestResult> {
-        if let Some(error) = &self.liquidation_error {
+        if let Some(error) = &self.terminal_error {
             anyhow::bail!("{error}");
         }
 
-        let result = self.try_get_result()?;
+        let mut result = self.try_get_result()?;
+        result.summary.remove(SHUTDOWN_REASON);
+
+        // Keep the execution diagnostic out of the canonical v1 projection
+        result.summary.remove(SKIPPED_PRECISION_MISMATCH);
         let cache = self.kernel.cache.borrow();
         let orders = cache
             .orders(None, None, None, None, None)
@@ -1756,7 +1973,7 @@ impl BacktestEngine {
     }
 
     fn canonical_run_outcome(&self, balance_error: bool) -> CanonicalRunOutcome {
-        if self.funding_error.is_some() || balance_error {
+        if self.panicked || self.funding_error.is_some() || balance_error {
             CanonicalRunOutcome::Failed
         } else if self.run_finished.is_none() {
             CanonicalRunOutcome::Incomplete
@@ -1765,6 +1982,13 @@ impl BacktestEngine {
         } else {
             CanonicalRunOutcome::Completed
         }
+    }
+
+    fn skipped_precision_mismatch(&self) -> u64 {
+        self.venues
+            .values()
+            .map(|exchange| exchange.borrow().skipped_precision_mismatch())
+            .sum()
     }
 
     fn build_result_summary(
@@ -1821,6 +2045,15 @@ impl BacktestEngine {
             "positions.total_with_snapshots".to_string(),
             (counts.positions + counts.position_snapshots).to_string(),
         );
+
+        let skipped = self.skipped_precision_mismatch();
+        if skipped > 0 {
+            summary.insert(SKIPPED_PRECISION_MISMATCH.to_string(), skipped.to_string());
+        }
+
+        if let Some(reason) = self.kernel.shutdown_reason() {
+            summary.insert(SHUTDOWN_REASON.to_string(), reason);
+        }
 
         let mut venues: Vec<Venue> = self.venues.keys().copied().collect();
         venues.sort_by_key(ToString::to_string);
@@ -2352,6 +2585,9 @@ impl BacktestEngine {
                 let mut exchange = self.venues[venue_id].borrow_mut();
                 exchange.process_for_scope(ts_now, settlement_scope);
             }
+
+            // Deliver each venue pass's callbacks before the commands queued during it
+            Self::drain_callbacks()?;
             self.drain_command_queues()?;
 
             for venue_id in &active_venues {
@@ -2359,6 +2595,8 @@ impl BacktestEngine {
                     .borrow_mut()
                     .iterate_matching_engines(ts_now);
             }
+
+            Self::drain_callbacks()?;
 
             // Drain again so fill-triggered commands (e.g. hedge orders
             // from on_order_filled) are visible to has_pending_commands
@@ -2424,7 +2662,7 @@ impl BacktestEngine {
                 Ok(Some(plan)) => plans.push((exchange, plan)),
                 Ok(None) => (),
                 Err(e) => {
-                    self.liquidation_error = Some(e.to_string());
+                    self.terminal_error = Some(TerminalRunError::Liquidation(e.to_string()));
                     return Err(e);
                 }
             }
@@ -2440,10 +2678,28 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn drain_exec_client_events(&self) {
-        for client in &self.exec_clients {
-            client.drain_queued_events();
+    // Sends each buffered order event, then delivers its callbacks before the next event
+    fn drain_exec_client_events(&self) -> Result<(), CallbackDispatchError> {
+        if let Some(e) = actor::callback_failure() {
+            return Err(e);
         }
+
+        let endpoint = MessagingSwitchboard::exec_engine_process();
+
+        for client in &self.exec_clients {
+            client.try_drain_queued_events(|event| {
+                msgbus::send_order_event(endpoint, event);
+                Self::drain_callbacks()
+            })?;
+        }
+
+        Ok(())
+    }
+
+    // Callers must release engine, venue, and cache borrows first; commands stay queued
+    fn drain_callbacks() -> Result<(), CallbackDispatchError> {
+        while actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)? {}
+        Ok(())
     }
 
     fn drain_command_queues(&self) -> anyhow::Result<()> {
@@ -2454,20 +2710,74 @@ impl BacktestEngine {
         // Drain trading commands, exec client events, data commands, and callbacks
         // until all queues settle. Handles cascading re-entrancy
         // (e.g. strategy submits order from on_order_filled).
+        // The command drains stop at a latched callback failure, which the event drain reports
         loop {
             drain_trading_cmd_queue();
-            drain_data_cmd_queue();
+            self.drain_data_commands()?;
             self.check_exchange_errors()?;
-            self.drain_exec_client_events();
+            self.drain_exec_client_events()?;
             self.check_balance_error()?;
 
-            let callbacks_pending = actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?;
+            let callbacks_pending = if actor::can_skip_callback_drain() {
+                false
+            } else {
+                actor::drain_callbacks(CALLBACK_DRAIN_BUDGET)?
+            };
 
             if trading_cmd_queue_is_empty() && data_cmd_queue_is_empty() && !callbacks_pending {
                 break;
             }
         }
         Ok(())
+    }
+
+    #[cfg_attr(
+        not(feature = "streaming"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "Both replay paths call the same command drain"
+        )
+    )]
+    fn drain_data_commands(&self) -> anyhow::Result<()> {
+        #[cfg(feature = "streaming")]
+        if matches!(self.replay_mode, ReplayMode::Streaming) {
+            return drain_data_cmd_queue_with(
+                || {
+                    self.kernel
+                        .data_engine
+                        .borrow_mut()
+                        .set_backtest_catalog_reads_active(true);
+                    Instant::now() + CATALOG_READ_TIMEOUT // dst-ok: wall-clock deadline before dispatch
+                },
+                |deadline| {
+                    let mut engine = self.kernel.data_engine.borrow_mut();
+
+                    let result = engine.settle_backtest_catalog_reads(
+                        |worker, query, accept| worker.try_read_batches(query, deadline, accept),
+                        || {
+                            anyhow::ensure!(Instant::now() < deadline, CatalogReadTimeout); // dst-ok: wall-clock deadline
+                            Ok(())
+                        },
+                    );
+
+                    engine.set_backtest_catalog_reads_active(false);
+                    result
+                },
+            );
+        }
+
+        drain_data_cmd_queue();
+        Ok(())
+    }
+
+    #[cfg(feature = "streaming")]
+    fn cancel_catalog_reads(&mut self) {
+        self.replay_mode = ReplayMode::OneShot;
+        self.kernel
+            .data_engine
+            .borrow_mut()
+            .cancel_backtest_catalog_reads();
     }
 
     fn init_command_senders() {
@@ -2645,6 +2955,14 @@ impl BacktestEngine {
         log::info!("Total orders: {num_orders}");
         log::info!("Total positions: {num_positions}");
 
+        let skipped = self.skipped_precision_mismatch();
+        if skipped > 0 && !self.precision_skip_warned.replace(true) {
+            log::warn!(
+                "Skipped {skipped} market data events due to precision mismatches; \
+                 see BacktestResult.summary[\"{SKIPPED_PRECISION_MISMATCH}\"]"
+            );
+        }
+
         if self.config.run_analysis {
             let analyzer = self.kernel.portfolio.borrow().try_analyzer().map_err(|e| {
                 anyhow::anyhow!(
@@ -2717,6 +3035,17 @@ impl BacktestEngine {
     }
 }
 
+#[cfg(feature = "streaming")]
+enum ReplayMode {
+    OneShot,
+    Streaming,
+}
+
+struct InitialInstrument {
+    definition: InstrumentAny,
+    venue_registered: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ResultCounts {
     events: usize,
@@ -2734,6 +3063,34 @@ struct ClockSnapshot {
 impl ClockSnapshot {
     fn iter(&self) -> impl Iterator<Item = &Rc<RefCell<dyn Clock>>> {
         std::iter::once(&self.clock).chain(self.components.iter())
+    }
+}
+
+enum TerminalRunError {
+    Liquidation(String),
+    CatalogRead(String),
+    CatalogOutputSeal(String),
+}
+
+impl Display for TerminalRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Liquidation(message)
+        | Self::CatalogRead(message)
+        | Self::CatalogOutputSeal(message)) = self;
+        f.write_str(message)
+    }
+}
+
+fn is_catalog_read_timeout(error: &anyhow::Error) -> bool {
+    #[cfg(feature = "streaming")]
+    {
+        error.is::<CatalogReadTimeout>()
+    }
+
+    #[cfg(not(feature = "streaming"))]
+    {
+        let _ = error;
+        false
     }
 }
 
@@ -2834,23 +3191,30 @@ mod tests {
     use indexmap::IndexMap;
     use nautilus_common::{
         actor::{
-            DataActor, DataActorCore, data_actor::DataActorConfig,
-            registry::try_get_actor_unchecked,
+            Actor, DataActor, DataActorCore,
+            data_actor::DataActorConfig,
+            registry::{
+                ActorEntry, DetachedCallback, register_actor, reserve_actor_detached,
+                try_get_actor_unchecked,
+            },
         },
         component::{register_component_actor, reset_component},
         enums::Environment,
         messages::{
-            data::{DataCommand, UnsubscribeCommand},
+            data::{DataCommand, UnsubscribeCommand, UnsubscribeQuotes},
             execution::{
-                BatchModifyOrders, CancelAllOrders, ModifyOrder, SubmitOrder, TradingCommand,
+                BatchModifyOrders, CancelAllOrders, ModifyOrder, QueryAccount, SubmitOrder,
+                TradingCommand,
             },
+            system::ShutdownSystem,
         },
         msgbus::{
-            self, MessagingSwitchboard, TypedHandler,
+            self, MessagingSwitchboard, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
             stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
-            switchboard::get_event_order_topic,
+            switchboard::{get_event_order_topic, get_quotes_topic},
         },
         nautilus_actor,
+        runner::{DataCommandSender, TradingCommandMessage, TradingCommandSender},
     };
     #[cfg(feature = "streaming")]
     use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
@@ -3173,6 +3537,29 @@ mod tests {
         engine.kernel.shutdown_flag().set(shutdown);
 
         assert_eq!(engine.canonical_run_outcome(balance_error), expected);
+    }
+
+    #[rstest]
+    fn test_shutdown_reason_is_excluded_from_canonical_summary() {
+        let engine = create_engine();
+        let reason = "Traceback from /machine-specific/strategy.py";
+
+        let command = ShutdownSystem::new(
+            engine.trader_id(),
+            "TestComponent".into(),
+            Some(reason.to_string()),
+            UUID4::new(),
+            UnixNanos::from(1),
+            None,
+        );
+
+        let topic = MessagingSwitchboard::shutdown_system_topic();
+        msgbus::publish_any(topic, command.as_any());
+
+        let result = engine.get_result();
+        let canonical = engine.get_canonical_result().unwrap();
+        assert_eq!(result.summary[SHUTDOWN_REASON], reason);
+        assert_eq!(canonical.as_value()["summary"].get(SHUTDOWN_REASON), None);
     }
 
     #[rstest]
@@ -3499,6 +3886,7 @@ mod tests {
 
     struct TestSimulationModule {
         process_count: Rc<Cell<u32>>,
+        callback_trace: Rc<RefCell<Vec<String>>>,
     }
 
     impl SimulationModule for TestSimulationModule {
@@ -3509,9 +3897,11 @@ mod tests {
         fn process(
             &self,
             _ts_now: UnixNanos,
-            _ctx: &ExchangeContext,
+            ctx: &ExchangeContext,
         ) -> anyhow::Result<SimulationModuleResult> {
             self.process_count.set(self.process_count.get() + 1);
+            let venue = ctx.venue;
+            queue_turn_callback(&self.callback_trace, move || venue.to_string());
             Ok(SimulationModuleResult::NotReady)
         }
 
@@ -3620,17 +4010,462 @@ mod tests {
         msgbus::send_trading_command(MessagingSwitchboard::exec_engine_execute(), command);
     }
 
+    const TURN_ACTOR_ID: &str = "TURN-ACTOR";
+    const TURN_COMMAND_ENDPOINT: &str = "TurnCommand.execute";
+    const TURN_FAILURE_TOPIC: &str = "turn.failure";
+
+    #[derive(Debug)]
+    struct TurnActor;
+
+    impl Actor for TurnActor {
+        fn id(&self) -> Ustr {
+            Ustr::from(TURN_ACTOR_ID)
+        }
+
+        fn handle(&mut self, _msg: &dyn Any) {}
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    // Stands in for a queued author callback and records what it observes when delivered
+    struct TurnCallback {
+        observe: Option<Box<dyn FnOnce() -> String>>,
+        trace: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl DetachedCallback<TurnActor> for TurnCallback {
+        type Invocation = Box<dyn FnOnce() -> String>;
+
+        fn prepare(&mut self, _actor: &mut TurnActor, _current: bool) -> Option<Self::Invocation> {
+            self.observe.take()
+        }
+
+        fn invoke(&mut self, observe: Self::Invocation, _is_current: impl Fn() -> bool) {
+            self.trace.borrow_mut().push(observe());
+        }
+    }
+
+    fn queue_turn_callback(
+        trace: &Rc<RefCell<Vec<String>>>,
+        observe: impl FnOnce() -> String + 'static,
+    ) {
+        reserve_actor_detached::<TurnActor, TurnCallback>(Ustr::from(TURN_ACTOR_ID), 0)
+            .expect("callback admission")
+            .commit(TurnCallback {
+                observe: Some(Box::new(observe)),
+                trace: trace.clone(),
+            });
+    }
+
+    fn register_turn_actor_and_command(trace: &Rc<RefCell<Vec<String>>>) {
+        register_actor(TurnActor);
+        let trace = trace.clone();
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(move |_: TradingCommand| {
+                trace.borrow_mut().push("command".to_string());
+            }),
+        );
+    }
+
+    // Queues a trading command the way a synchronous subscriber does during an operation
+    fn send_turn_command() {
+        let command = TradingCommand::QueryAccount(QueryAccount::new(
+            TraderId::from("TRADER-001"),
+            None,
+            AccountId::from("BINANCE-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ));
+        let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
+        SyncTradingCommandSender.execute(message);
+    }
+
+    // For each order event publication, records it, sends a command, and queues a callback
+    fn trace_order_events(
+        engine: &BacktestEngine,
+        strategy_id: StrategyId,
+        trace: &Rc<RefCell<Vec<String>>>,
+    ) {
+        register_turn_actor_and_command(trace);
+        let cache = engine.kernel.cache.clone();
+        let trace = trace.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(strategy_id).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                let kind = format!("{:?}", event.event_type());
+                trace.borrow_mut().push(format!("published {kind}"));
+                send_turn_command();
+                let cache = cache.clone();
+                let client_order_id = event.client_order_id();
+                queue_turn_callback(&trace, move || {
+                    let status = cache.borrow().order(&client_order_id).unwrap().status();
+                    format!("delivered {kind} with order {status}")
+                });
+            }),
+            None,
+        );
+    }
+
+    // Latches a callback dispatch failure from inside a subscriber or command handler
+    fn latch_publication_failure() {
+        msgbus::subscribe_any(
+            TURN_FAILURE_TOPIC.into(),
+            ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
+            None,
+        );
+        let result =
+            std::panic::catch_unwind(|| msgbus::publish_any(TURN_FAILURE_TOPIC.into(), &0));
+
+        assert!(result.is_err());
+        assert_eq!(
+            actor::callback_failure(),
+            Some(CallbackDispatchError::PublicationUnwound)
+        );
+    }
+
+    fn limit_order(engine: &BacktestEngine, instrument: &CryptoPerpetual, id: &str) -> OrderAny {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(engine.trader_id())
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("1001.00"))
+            .build();
+        engine
+            .kernel
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(ClientId::from("BINANCE")), false)
+            .unwrap();
+        order
+    }
+
+    fn submit_order(order: &OrderAny) {
+        send_execution_command(TradingCommand::SubmitOrder(SubmitOrder::new(
+            order.trader_id(),
+            Some(ClientId::from("BINANCE")),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.init_event().clone(),
+            order.exec_algorithm_id(),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        )));
+    }
+
     #[rstest]
-    #[case(false, false, 0)]
-    #[case(false, true, 1)]
-    #[case(true, true, 1)]
+    fn test_buffered_order_events_deliver_callbacks_before_the_next_event(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-BUFFERED");
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        trace_order_events(&engine, order.strategy_id(), &trace);
+
+        submit_order(&order);
+        engine.drain_command_queues().unwrap();
+
+        assert_eq!(
+            *trace.borrow(),
+            [
+                "published Submitted",
+                "delivered Submitted with order SUBMITTED",
+                "published Accepted",
+                "delivered Accepted with order ACCEPTED",
+                "command",
+                "command",
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::one_pass(1)]
+    #[case::two_passes(CALLBACK_DRAIN_BUDGET + 1)]
+    fn test_replay_row_delivers_callbacks_before_queued_commands(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] callbacks: usize,
+    ) {
+        let mut engine = create_engine();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        engine.add_instrument(&instrument).unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_turn_actor_and_command(&trace);
+        let observed = trace.clone();
+        msgbus::subscribe_quotes(
+            get_quotes_topic(instrument.id()).into(),
+            TypedHandler::from(move |_: &QuoteTick| {
+                observed.borrow_mut().push("published quote".to_string());
+                send_turn_command();
+
+                for _ in 0..callbacks {
+                    queue_turn_callback(&observed, || "delivered quote".to_string());
+                }
+            }),
+            None,
+        );
+
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        engine
+            .add_data(vec![Data::Quote(quote)], None, true, true)
+            .unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+
+        let mut expected = vec!["published quote"];
+        expected.extend(vec!["delivered quote"; callbacks]);
+        expected.push("command");
+        assert_eq!(*trace.borrow(), expected);
+    }
+
+    // A marketable order is accepted and filled in the command pass.
+    // An expiring order is accepted in the command pass and expired in the matching pass.
+    #[rstest]
+    #[case::marketable(
+        false,
+        &[
+            "published Submitted",
+            "delivered Submitted with order SUBMITTED",
+            "command",
+            "published Accepted",
+            "published Filled",
+            "delivered Accepted with order FILLED",
+            "delivered Filled with order FILLED",
+            "command",
+            "command",
+        ]
+    )]
+    #[case::expiring(
+        true,
+        &[
+            "published Submitted",
+            "delivered Submitted with order SUBMITTED",
+            "command",
+            "published Accepted",
+            "delivered Accepted with order ACCEPTED",
+            "command",
+            "published Expired",
+            "delivered Expired with order EXPIRED",
+            "command",
+        ]
+    )]
+    fn test_venue_passes_deliver_callbacks_before_queued_commands(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] expiring: bool,
+        #[case] expected: &[&str],
+    ) {
+        let engine = create_engine_with_message_queue(&crypto_perpetual_ethusdt, true);
+
+        let quote = QuoteTick::new(
+            crypto_perpetual_ethusdt.id,
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        msgbus::send_quote(
+            format!(
+                "SimulatedExchange.process_new_quote.{}",
+                crypto_perpetual_ethusdt.id.venue
+            )
+            .into(),
+            &quote,
+        );
+
+        let order = if expiring {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(engine.trader_id())
+                .instrument_id(crypto_perpetual_ethusdt.id)
+                .client_order_id(ClientOrderId::from("O-TURN-EXPIRING"))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from("999.00"))
+                .time_in_force(TimeInForce::Gtd)
+                .expire_time(UnixNanos::from(1))
+                .build();
+            engine
+                .kernel
+                .cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(ClientId::from("BINANCE")), false)
+                .unwrap();
+            order
+        } else {
+            limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-MARKETABLE")
+        };
+
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        trace_order_events(&engine, order.strategy_id(), &trace);
+
+        submit_order(&order);
+        engine
+            .settle_venues(UnixNanos::from(1), SettlementScope::All)
+            .unwrap();
+
+        assert_eq!(*trace.borrow(), expected);
+    }
+
+    #[rstest]
+    fn test_buffered_order_event_failure_stops_the_next_event(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-FAILURE");
+        let published = Rc::new(RefCell::new(Vec::new()));
+        let observed = published.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(order.strategy_id()).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                observed
+                    .borrow_mut()
+                    .push(format!("{:?}", event.event_type()));
+                latch_publication_failure();
+            }),
+            None,
+        );
+
+        submit_order(&order);
+        let error = engine.drain_command_queues().unwrap_err();
+        let status = engine
+            .kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status();
+        actor::clear_callbacks().unwrap();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(*published.borrow(), ["Submitted"]);
+        assert_eq!(status, OrderStatus::Submitted);
+    }
+
+    #[rstest]
+    fn test_command_failure_stops_later_commands_and_buffered_events(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-COMMAND");
+        let data_command_count = engine.kernel.data_engine.borrow().command_count();
+        let dispatched = Rc::new(Cell::new(0));
+        let count = dispatched.clone();
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(move |_: TradingCommand| {
+                count.set(count.get() + 1);
+                latch_publication_failure();
+            }),
+        );
+
+        submit_order(&order);
+        send_turn_command();
+        send_turn_command();
+        SyncDataCommandSender.execute(DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(
+            UnsubscribeQuotes::new(
+                crypto_perpetual_ethusdt.id,
+                Some(ClientId::from("BINANCE")),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ),
+        )));
+        let error = engine.drain_command_queues().unwrap_err();
+        let status = engine
+            .kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status();
+        let trading_queue_empty = trading_cmd_queue_is_empty();
+        let data_queue_empty = data_cmd_queue_is_empty();
+        clear_command_queues();
+        actor::clear_callbacks().unwrap();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert_eq!(dispatched.get(), 1);
+        assert!(!trading_queue_empty);
+        assert!(!data_queue_empty);
+        assert_eq!(
+            engine.kernel.data_engine.borrow().command_count(),
+            data_command_count
+        );
+        assert_eq!(status, OrderStatus::Initialized);
+    }
+
+    #[rstest]
+    fn test_abort_discards_buffered_order_events(crypto_perpetual_ethusdt: CryptoPerpetual) {
+        let mut engine = create_immediate_engine(&crypto_perpetual_ethusdt);
+        let order = limit_order(&engine, &crypto_perpetual_ethusdt, "O-TURN-ABORT");
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(|_: TradingCommand| latch_publication_failure()),
+        );
+
+        submit_order(&order);
+        send_turn_command();
+        let error = engine.drain_command_queues().unwrap_err();
+        engine.abort_run();
+        let end_result = engine.end();
+        let status = engine
+            .kernel
+            .cache
+            .borrow()
+            .order(&order.client_order_id())
+            .unwrap()
+            .status();
+
+        assert_eq!(
+            error.downcast_ref::<CallbackDispatchError>(),
+            Some(&CallbackDispatchError::PublicationUnwound)
+        );
+        assert!(end_result.is_ok(), "{end_result:?}");
+        assert_eq!(status, OrderStatus::Initialized);
+    }
+
+    #[rstest]
+    #[case(false, false, 0, &[])]
+    #[case(false, true, 1, &["SIM"])]
+    #[case(true, true, 1, &["BINANCE", "SIM"])]
     fn test_run_venue_modules_settles_only_when_enabled(
         #[case] first_enabled: bool,
         #[case] second_enabled: bool,
         #[case] expected_ns: u64,
+        #[case] expected_callbacks: &[&str],
     ) {
         let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
         let process_count = Rc::new(Cell::new(0));
+        let callback_trace = Rc::new(RefCell::new(Vec::new()));
+        register_actor(TurnActor);
 
         for (venue, enabled) in [
             (Venue::from("BINANCE"), first_enabled),
@@ -3640,6 +4475,7 @@ mod tests {
                 .then(|| {
                     SimulationModuleHandle::new(TestSimulationModule {
                         process_count: Rc::clone(&process_count),
+                        callback_trace: Rc::clone(&callback_trace),
                     })
                 })
                 .into_iter()
@@ -3669,6 +4505,7 @@ mod tests {
             process_count.get(),
             u32::from(first_enabled) + u32::from(second_enabled)
         );
+        assert_eq!(*callback_trace.borrow(), expected_callbacks);
     }
 
     #[rstest]
@@ -3834,7 +4671,7 @@ mod tests {
         assert_eq!(engine.run_finished(), finished);
 
         engine.reset().unwrap();
-        assert!(engine.liquidation_error.is_none());
+        assert!(engine.terminal_error.is_none());
 
         #[cfg(feature = "streaming")]
         {
@@ -5888,6 +6725,29 @@ mod tests {
     }
 
     #[rstest]
+    fn test_startup_settles_callbacks_and_defers_their_trading_commands() {
+        let mut engine = create_engine();
+        let clocks = engine.collect_all_clocks();
+        engine
+            .initialize_run(UnixNanos::from(1), None, &clocks)
+            .unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_turn_actor_and_command(&trace);
+        queue_turn_callback(&trace, || {
+            send_turn_command();
+            "startup callback".to_string()
+        });
+
+        engine.start_trader().unwrap();
+        assert_eq!(trace.borrow().as_slice(), ["startup callback"]);
+        assert!(!trading_cmd_queue_is_empty());
+
+        engine.drain_command_queues().unwrap();
+        assert_eq!(trace.borrow().as_slice(), ["startup callback", "command"]);
+        engine.end().unwrap();
+    }
+
+    #[rstest]
     fn test_run_impl_event_store_replay_skips_trader_start() {
         let mut engine = create_engine_with_replay_store(false);
 
@@ -5903,6 +6763,64 @@ mod tests {
         assert!(engine.kernel.is_event_store_replay_configured());
         assert!(engine.kernel.is_event_store_replay());
         assert!(!engine.kernel.trader.borrow().is_running());
+    }
+
+    #[rstest]
+    fn test_managed_native_stop_failure_is_scoped_to_finalization() {
+        #[derive(Debug)]
+        struct FailingStopStrategy {
+            core: StrategyCore,
+        }
+
+        impl DataActor for FailingStopStrategy {
+            fn on_stop(&mut self) -> anyhow::Result<()> {
+                anyhow::bail!("Native stop hook failed")
+            }
+        }
+
+        nautilus_strategy!(FailingStopStrategy);
+
+        let mut engine = create_engine();
+        let strategy_id = StrategyId::from("FAIL-STOP-001");
+        let exit_time = UnixNanos::new(1_000_000);
+
+        let config = StrategyConfig {
+            strategy_id: Some(strategy_id),
+            manage_stop: true,
+            market_exit_interval_ms: 1,
+            ..Default::default()
+        };
+
+        engine
+            .add_strategy(FailingStopStrategy {
+                core: StrategyCore::new(config),
+            })
+            .unwrap();
+
+        engine
+            .run(Some(0.into()), Some(exit_time), None, true)
+            .unwrap();
+        engine
+            .kernel
+            .trader
+            .borrow_mut()
+            .stop_strategy(&strategy_id)
+            .unwrap();
+
+        let error = engine.end().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "FAIL-STOP-001 Failed to stop after market exit: Native stop hook failed"
+        );
+        assert!(engine.run_finished().is_some());
+        assert_eq!(engine.backtest_end(), Some(exit_time));
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopping,
+        );
+        assert!(engine.kernel.trader.borrow().is_stopped());
+
+        engine.end().unwrap();
     }
 
     #[rstest]
@@ -5932,6 +6850,61 @@ mod tests {
         engine
             .run(Some(0.into()), Some(1.into()), None, false)
             .unwrap();
+    }
+
+    #[rstest]
+    #[case::end(false)]
+    #[case::abort(true)]
+    fn test_callback_failure_during_trader_stop_ends_pending_exit(#[case] abort: bool) {
+        let (mut engine, strategy_id) = create_engine_with_strategy(true);
+        engine
+            .run(
+                Some(UnixNanos::from(0)),
+                Some(UnixNanos::from(1)),
+                None,
+                true,
+            )
+            .unwrap();
+        let initialized = Rc::new(Cell::new(0));
+        let count = initialized.clone();
+        msgbus::subscribe_order_events(
+            get_event_order_topic(strategy_id).into(),
+            TypedHandler::from(move |event: &OrderEventAny| {
+                if matches!(event, OrderEventAny::Initialized(_)) {
+                    count.set(count.get() + 1);
+                    latch_publication_failure();
+                }
+            }),
+            None,
+        );
+
+        if abort {
+            engine.abort_run();
+        } else {
+            let error = engine.end().unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<CallbackDispatchError>(),
+                Some(&CallbackDispatchError::PublicationUnwound)
+            );
+        }
+
+        assert_eq!(initialized.get(), 1);
+        assert!(engine.kernel.trader.borrow().is_stopped());
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(actor::callback_failure(), None);
+
+        {
+            let cache = engine.kernel.cache.borrow();
+            let positions = cache.positions_open_refs(None, None, Some(&strategy_id), None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("1.000"));
+        }
+
+        engine.reset().unwrap();
+        engine.dispose();
     }
 
     #[rstest]
@@ -6279,11 +7252,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
+    #[case::oneshot(false, false)]
+    #[case::streaming(true, false)]
+    #[case::after_catalog_timeout(true, true)]
     fn test_reset_returns_component_failure_after_cleanup(
         crypto_perpetual_ethusdt: CryptoPerpetual,
         #[case] streaming: bool,
+        #[case] catalog_timeout: bool,
     ) {
         let mut engine = create_engine();
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
@@ -6319,6 +7294,11 @@ mod tests {
         assert!(engine.data_iterator.is_done());
         assert_eq!(engine.run_config_id.as_deref(), Some("reset-test"));
 
+        let timeout = anyhow::anyhow!("catalog timeout");
+        if catalog_timeout {
+            engine.abort_catalog_read(&timeout);
+        }
+
         let result = engine.reset();
 
         assert_eq!(engine.run_config_id, None);
@@ -6340,6 +7320,118 @@ mod tests {
             ComponentState::Resetting
         );
         assert_eq!(result.unwrap_err().to_string(), "synthetic reset failure");
+
+        if catalog_timeout {
+            let time = engine.kernel.clock.borrow().timestamp_ns();
+            let error = engine
+                .run(Some(quote.ts_init), Some(quote.ts_init), None, true)
+                .unwrap_err();
+            assert_eq!(error.to_string(), timeout.to_string());
+            assert_eq!(engine.kernel.clock.borrow().timestamp_ns(), time);
+        }
+    }
+
+    #[cfg(feature = "streaming")]
+    #[rstest]
+    #[case::sealed(false)]
+    #[case::seal_failure(true)]
+    fn test_catalog_timeout_reset_seals_streaming_output(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] fail_seal: bool,
+    ) {
+        use nautilus_system::config::{RotationConfig, StreamingConfig};
+
+        let directory = tempfile::tempdir().unwrap();
+        let instance_id = UUID4::new();
+
+        let config = BacktestEngineConfig {
+            instance_id: Some(instance_id),
+            streaming: Some(StreamingConfig::new(
+                directory.path().to_string_lossy().into_owned(),
+                None,
+                1_000,
+                false,
+                RotationConfig::NoRotation,
+            )),
+            bypass_logging: true,
+            run_analysis: false,
+            ..Default::default()
+        };
+
+        let mut engine = BacktestEngine::new(config).unwrap();
+        let instrument_id = crypto_perpetual_ethusdt.id();
+        let timestamp = UnixNanos::from(1_000_000_000);
+
+        let quote = QuoteTick::new(
+            instrument_id,
+            Price::from("999.00"),
+            Price::from("1000.00"),
+            Quantity::from("1.000"),
+            Quantity::from("2.000"),
+            timestamp,
+            timestamp,
+        );
+
+        let topic = get_quotes_topic(instrument_id);
+        let quotes = directory
+            .path()
+            .join("backtest")
+            .join(instance_id.to_string())
+            .join("quotes");
+
+        engine
+            .run(Some(timestamp), Some(timestamp), None, true)
+            .unwrap();
+        msgbus::publish_quote(topic, &quote);
+        engine.abort_catalog_read(&CatalogReadTimeout.into());
+
+        let read_files = || {
+            std::fs::read_dir(&quotes)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>()
+        };
+
+        if fail_seal {
+            let [partial] = read_files().try_into().unwrap();
+            let destination = partial.with_extension("");
+            std::fs::create_dir(&destination).unwrap();
+            let reset_error = engine.reset().unwrap_err().to_string();
+            assert!(reset_error.contains("Failed to close streaming writer"));
+            assert!(reset_error.ends_with("Create a new backtest engine to replay"));
+
+            std::fs::remove_dir(&destination).unwrap();
+            let retry_error = engine.reset().unwrap_err().to_string();
+            let next_time = UnixNanos::from(2_000_000_000);
+            let replay_error = engine
+                .run(Some(next_time), Some(next_time), None, true)
+                .unwrap_err()
+                .to_string();
+
+            assert_eq!(retry_error, reset_error);
+            assert_eq!(replay_error, reset_error);
+            assert_eq!(engine.kernel.clock.borrow().timestamp_ns(), timestamp);
+            return;
+        }
+
+        engine.reset().unwrap();
+        let [first] = read_files().try_into().unwrap();
+        let first_bytes = std::fs::read(&first).unwrap();
+
+        engine
+            .run(Some(timestamp), Some(timestamp), None, true)
+            .unwrap();
+        msgbus::publish_quote(topic, &quote);
+        engine.end().unwrap();
+
+        let files = read_files();
+        assert_eq!(files.len(), 2);
+        assert!(
+            files.iter().all(|file| {
+                file.extension().and_then(std::ffi::OsStr::to_str) == Some("feather")
+            })
+        );
+        assert_eq!(std::fs::read(first).unwrap(), first_bytes);
     }
 
     #[rstest]
@@ -6859,9 +7951,19 @@ mod tests {
         struct SpawnAlgorithm {
             core: ExecutionAlgorithmCore,
             ids: Rc<RefCell<Vec<ClientOrderId>>>,
+            reset_probe_id: ClientOrderId,
         }
 
-        impl DataActor for SpawnAlgorithm {}
+        impl DataActor for SpawnAlgorithm {
+            fn on_reset(&mut self) -> anyhow::Result<()> {
+                let sequence = self.core.spawn_sequence(&self.reset_probe_id);
+                anyhow::ensure!(
+                    sequence == Some(1),
+                    "Expected first probe spawn, found {sequence:?}"
+                );
+                Ok(())
+            }
+        }
 
         nautilus_execution_algorithm!(SpawnAlgorithm, {
             fn on_order(&mut self, mut order: OrderAny) -> anyhow::Result<()> {
@@ -6883,6 +7985,8 @@ mod tests {
             core: StrategyCore,
             instrument_id: InstrumentId,
             algorithm_id: ExecAlgorithmId,
+            primary_id: ClientOrderId,
+            reset_probe_id: ClientOrderId,
         }
 
         nautilus_strategy!(AlgorithmStrategy);
@@ -6904,12 +8008,29 @@ mod tests {
                     Some(self.algorithm_id),
                     None,
                     None,
-                    Some(ClientOrderId::from("RESET-PRIMARY")),
+                    Some(self.primary_id),
                 );
                 self.submit_order(order, None, None, None)
             }
+
+            fn on_reset(&mut self) -> anyhow::Result<()> {
+                let entry = ActorEntry::<SpawnAlgorithm>::find(&self.algorithm_id.inner()).unwrap();
+                entry.step(|algo| {
+                    let sequence = algo.core.spawn_sequence(&self.primary_id);
+                    anyhow::ensure!(
+                        sequence.is_none(),
+                        "Found a stale spawn sequence: {sequence:?}"
+                    );
+                    let _ = algo.core.spawn_client_order_id(&self.reset_probe_id);
+                    Ok(())
+                })??;
+
+                Ok(())
+            }
         }
 
+        let primary_id = ClientOrderId::from("RESET-PRIMARY");
+        let reset_probe_id = ClientOrderId::from("RESET-PROBE");
         let mut engine = create_engine();
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
         engine.add_instrument(&instrument).unwrap();
@@ -6922,6 +8043,7 @@ mod tests {
                     ..Default::default()
                 }),
                 ids: Rc::clone(&ids),
+                reset_probe_id,
             })
             .unwrap();
 
@@ -6933,6 +8055,8 @@ mod tests {
                 }),
                 instrument_id: instrument.id(),
                 algorithm_id,
+                primary_id,
+                reset_probe_id,
             })
             .unwrap();
 

@@ -601,7 +601,9 @@ pub(crate) fn snapshot_covering_fill<'a>(
         .find(|fill| ts_event < fill.ts_event && is_synthetic_position_fill(cache, fill))
 }
 
-pub(crate) fn is_synthetic_position_fill(cache: &Cache, fill: &OrderFilled) -> bool {
+/// Returns whether the fill belongs to a synthetic position correction.
+#[must_use]
+pub fn is_synthetic_position_fill(cache: &Cache, fill: &OrderFilled) -> bool {
     cache.order(&fill.client_order_id).is_some_and(|order| {
         order.tags().is_some_and(|tags| {
             tags.iter()
@@ -850,10 +852,19 @@ fn extract_fills_for_instrument(
         }
     }
 
+    let recovers_pending_cancel_fills = order_map.values().any(|order| {
+        order.account_id == mass_status.account_id
+            && order.order_status == OrderStatus::PendingCancel
+    });
+
     // Extract fills
     for (venue_order_id, fill_reports) in mass_status.fill_reports() {
         for fill in fill_reports {
             if fill.instrument_id == instrument_id {
+                if recovers_pending_cancel_fills && fill.account_id != mass_status.account_id {
+                    continue;
+                }
+
                 if fill.last_qty.is_zero() {
                     log::warn!("Skipping zero-quantity fill report: {fill}");
                     continue;
