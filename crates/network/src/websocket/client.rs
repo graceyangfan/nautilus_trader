@@ -74,7 +74,7 @@ use nautilus_cryptography::tls::create_tls_config;
 use parking_lot::RwLock;
 #[cfg(feature = "transport-sockudo")]
 use sockudo_ws::{
-    Config as SockudoConfig, Http1, Role, Stream as SockudoStream,
+    CompressedWebSocketStream, Config as SockudoConfig, Http1, Role, Stream as SockudoStream,
     WebSocketStream as SockudoWebSocketStream,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -105,7 +105,8 @@ use super::{
 use crate::net::TcpStream;
 #[cfg(feature = "transport-sockudo")]
 use crate::transport::sockudo::{
-    PrefixedIo, SockudoTransport, client_handshake_with_headers, validate_extra_headers,
+    PrefixedIo, SockudoMessageTransport, SockudoTransport, client_deflate_config,
+    client_handshake_with_headers, validate_extra_headers,
 };
 use crate::{
     RECONNECTED, SocketState, SocketStateSink,
@@ -628,7 +629,10 @@ impl WebSocketClientInner {
         frame_activity: Option<Arc<AtomicBool>>,
     ) -> Result<(MessageWriter, MessageReader), TransportError> {
         #[cfg(all(feature = "simulation", madsim))]
-        if backend == TransportBackend::Sockudo {
+        if matches!(
+            backend,
+            TransportBackend::Sockudo | TransportBackend::SockudoCompressed
+        ) {
             return Err(TransportError::Other(
                 "Sockudo timers are unsupported under simulation; select Tungstenite".into(),
             ));
@@ -645,6 +649,8 @@ impl WebSocketClientInner {
             max_message_size_bytes,
             max_frame_size_bytes,
             frame_activity,
+            #[cfg(feature = "transport-sockudo")]
+            require_deflate: backend == TransportBackend::SockudoCompressed,
         };
 
         match backend {
@@ -657,7 +663,7 @@ impl WebSocketClientInner {
                 }
                 None => Self::connect_tungstenite(url, headers, limits).await,
             },
-            TransportBackend::Sockudo => {
+            TransportBackend::Sockudo | TransportBackend::SockudoCompressed => {
                 #[cfg(feature = "transport-sockudo")]
                 {
                     match proxy_url {
@@ -879,9 +885,31 @@ impl WebSocketClientInner {
         // construction; sockudo's handshake error drops the rejection status
         // the retry policy needs.
         let mut stream = FrameStream::new(stream, limits.frame_activity.clone());
-        let handshake =
-            client_handshake_with_headers(&mut stream, &target.host_header, &target.path, headers)
-                .await?;
+        let handshake = client_handshake_with_headers(
+            &mut stream,
+            &target.host_header,
+            &target.path,
+            headers,
+            limits.require_deflate,
+        )
+        .await?;
+
+        if limits.require_deflate {
+            let deflate = client_deflate_config(handshake.extensions.as_deref())?;
+            let ws = CompressedWebSocketStream::client_with_leftover(
+                SockudoStream::<Http1>::new(stream),
+                sockudo_protocol_config(&limits),
+                deflate,
+                handshake.leftover,
+            );
+            let transport: BoxedWsTransport = Box::pin(SockudoMessageTransport::new(ws));
+            return Ok(transport.split());
+        }
+        if handshake.extensions.is_some() {
+            return Err(TransportError::Handshake(
+                "unsolicited WebSocket extension".into(),
+            ));
+        }
 
         // Reading the HTTP 101 may also read the first WebSocket frame prefix;
         // replay it only when present so the ordinary path stays unwrapped.
@@ -905,6 +933,8 @@ struct InboundConfig {
     max_message_size_bytes: Option<usize>,
     max_frame_size_bytes: Option<usize>,
     frame_activity: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "transport-sockudo")]
+    require_deflate: bool,
 }
 
 fn validate_honored_writer_settings(config: &WebSocketConfig) -> Result<(), TransportError> {
@@ -1281,6 +1311,8 @@ mod connection_error_tests {
             max_message_size_bytes: Some(32),
             max_frame_size_bytes: None,
             frame_activity: None,
+            #[cfg(feature = "transport-sockudo")]
+            require_deflate: false,
         };
 
         let config = tungstenite_protocol_config(&limits).expect("override should build a config");
@@ -7059,6 +7091,70 @@ mod rust_tests {
         }
     }
 
+    #[rstest]
+    #[case::negotiated(true)]
+    #[case::declined(false)]
+    #[tokio::test]
+    #[cfg(all(feature = "transport-sockudo", not(feature = "turmoil")))]
+    async fn required_deflate_transport_negotiates_and_decodes(#[case] negotiated: bool) {
+        let (client_io, mut server_io) = tokio::io::duplex(8192);
+        let target = SockudoTarget::parse("ws://localhost/ws").unwrap();
+        let limits = InboundConfig {
+            require_deflate: true,
+            ..Default::default()
+        };
+        let payload = "compressed orderbook update ".repeat(100);
+        let expected = payload.clone();
+        let server = async move {
+            let raw = read_http_request(&mut server_io).await;
+            let request = std::str::from_utf8(&raw).unwrap();
+            assert_eq!(
+                extract_header(request, "Sec-WebSocket-Extensions"),
+                Some("permessage-deflate; client_max_window_bits")
+            );
+            let key = extract_header(request, "Sec-WebSocket-Key").unwrap();
+            let accept = sockudo_ws::handshake::generate_accept_key(key);
+            let response = sockudo_ws::handshake::build_response(
+                &accept,
+                None,
+                negotiated.then_some("permessage-deflate"),
+            );
+            server_io.write_all(&response).await.unwrap();
+            if negotiated {
+                let mut ws = CompressedWebSocketStream::server(
+                    server_io,
+                    SockudoConfig::default(),
+                    sockudo_ws::DeflateConfig::default(),
+                );
+                ws.send(sockudo_ws::protocol::Message::text(payload))
+                    .await
+                    .unwrap();
+                let reply = ws.next().await.unwrap().unwrap();
+                assert_eq!(Message::from(reply), Message::text("received"));
+            }
+        };
+        let client = async {
+            let result =
+                WebSocketClientInner::finish_sockudo_handshake(client_io, &target, &[], limits)
+                    .await;
+            if negotiated {
+                let (mut writer, mut reader) = result.unwrap();
+                assert_eq!(
+                    reader.next().await.unwrap().unwrap(),
+                    Message::text(expected)
+                );
+                writer.send(Message::text("received")).await.unwrap();
+            } else {
+                assert!(matches!(result, Err(TransportError::Handshake(_))));
+            }
+        };
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            tokio::join!(client, server);
+        })
+        .await
+        .unwrap();
+    }
+
     #[cfg(feature = "transport-sockudo")]
     fn extract_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
         request.lines().find_map(|line| {
@@ -8611,6 +8707,7 @@ mod rust_tests {
                 }
                 #[cfg(not(feature = "transport-sockudo"))]
                 TransportBackend::Sockudo => unreachable!(),
+                TransportBackend::SockudoCompressed => unreachable!(),
             }
         };
 
