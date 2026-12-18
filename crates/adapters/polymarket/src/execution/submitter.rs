@@ -59,7 +59,7 @@ use crate::{
     },
     http::{
         clob::PolymarketClobHttpClient,
-        error::{Error, Result as HttpResult, sanitize_error_text},
+        error::{Error, Result as HttpResult, sanitize_error_text, standalone_ioc_submit_error},
         models::{ClobBookLevel, ClobMarketOrderBook, PolymarketOpenOrder, PolymarketOrder},
         query::{CancelMarketOrdersParams, CancelResponse, OrderResponse},
     },
@@ -266,9 +266,13 @@ impl OrderSubmitter {
 
                     async move {
                         let result = http_client
-                            .post_order_guarded(&poly_order, order_type, false, || {
-                                self.ensure_submission_allowed()
-                            })
+                            .post_order_guarded(
+                                &poly_order,
+                                order_type,
+                                false,
+                                Error::from_status_code,
+                                || self.ensure_submission_allowed(),
+                            )
                             .await;
 
                         if result.as_ref().is_err_and(Error::is_submit_outcome_unknown) {
@@ -286,17 +290,14 @@ impl OrderSubmitter {
             .await
         {
             Ok(response) => {
-                let outcome = submit_response_outcome(&response, time_in_force);
                 let earlier_attempt_unknown = saw_unknown_outcome.load(Ordering::Acquire);
 
-                if outcome == SubmitResponseOutcome::Unknown
-                    || (earlier_attempt_unknown
-                        && !submit_response_confirms_expected(
-                            &response,
-                            expected_venue_order_id,
-                            time_in_force,
-                        ))
-                {
+                if submit_response_is_unknown(
+                    &response,
+                    expected_venue_order_id,
+                    time_in_force,
+                    earlier_attempt_unknown,
+                ) {
                     return Err(UnknownSubmitError {
                         reason: submit_response_unknown_reason(
                             &response,
@@ -574,9 +575,19 @@ impl OrderSubmitter {
     pub(crate) async fn post_limit_order_submission(
         &self,
         submission: SignedLimitOrderSubmission,
+        standalone: bool,
     ) -> crate::http::error::Result<OrderResponse> {
         let http_client = self.http_client.clone();
         let saw_unknown_outcome = Arc::new(AtomicBool::new(false));
+
+        let classify_error = if standalone
+            && submission.order_type == PolymarketOrderType::FAK
+            && !submission.post_only
+        {
+            standalone_ioc_submit_error
+        } else {
+            Error::from_status_code
+        };
 
         let result = self
             .retry_manager
@@ -593,6 +604,7 @@ impl OrderSubmitter {
                                 &submission.order,
                                 submission.order_type,
                                 submission.post_only,
+                                classify_error,
                                 || self.ensure_submission_allowed(),
                             )
                             .await;
@@ -615,15 +627,13 @@ impl OrderSubmitter {
             Ok(response) => {
                 let time_in_force = TimeInForce::from(submission.order_type);
                 let earlier_attempt_unknown = saw_unknown_outcome.load(Ordering::Acquire);
-                let outcome = submit_response_outcome(&response, time_in_force);
-                if outcome == SubmitResponseOutcome::Unknown
-                    || (earlier_attempt_unknown
-                        && !submit_response_confirms_expected(
-                            &response,
-                            submission.expected_venue_order_id,
-                            time_in_force,
-                        ))
-                {
+
+                if submit_response_is_unknown(
+                    &response,
+                    submission.expected_venue_order_id,
+                    time_in_force,
+                    earlier_attempt_unknown,
+                ) {
                     Err(Error::decode(submit_response_unknown_reason(
                         &response,
                         earlier_attempt_unknown,
@@ -797,6 +807,19 @@ pub(super) fn submit_response_venue_order_id(response: &OrderResponse) -> Option
         .order_id
         .as_deref()
         .and_then(|order_id| VenueOrderId::new_checked(order_id).ok())
+}
+
+fn submit_response_is_unknown(
+    response: &OrderResponse,
+    expected_venue_order_id: VenueOrderId,
+    time_in_force: TimeInForce,
+    earlier_attempt_unknown: bool,
+) -> bool {
+    if earlier_attempt_unknown {
+        !submit_response_confirms_expected(response, expected_venue_order_id, time_in_force)
+    } else {
+        submit_response_outcome(response, time_in_force) == SubmitResponseOutcome::Unknown
+    }
 }
 
 fn submit_response_confirms_expected(
@@ -1245,7 +1268,9 @@ mod tests {
                     .post_limit_order_submissions(vec![submission.clone(), submission])
                     .await?;
             } else {
-                submitter.post_limit_order_submission(submission).await?;
+                submitter
+                    .post_limit_order_submission(submission, true)
+                    .await?;
             }
         }
 
