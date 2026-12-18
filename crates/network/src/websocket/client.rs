@@ -6998,6 +6998,84 @@ mod rust_tests {
         server.abort();
     }
 
+    #[tokio::test]
+    #[cfg(all(feature = "transport-sockudo", not(feature = "turmoil")))]
+    async fn compressed_reconnect_negotiates_fresh_connection_epoch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut connections = Vec::new();
+            for epoch in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                let request = std::str::from_utf8(&request).unwrap();
+                assert_eq!(
+                    extract_header(request, "Sec-WebSocket-Extensions"),
+                    Some("permessage-deflate; client_max_window_bits")
+                );
+                let key = extract_header(request, "Sec-WebSocket-Key").unwrap();
+                let accept = sockudo_ws::handshake::generate_accept_key(key);
+                let response = sockudo_ws::handshake::build_response(
+                    &accept,
+                    None,
+                    Some("permessage-deflate; client_max_window_bits=11"),
+                );
+                stream.write_all(&response).await.unwrap();
+                let mut ws = CompressedWebSocketStream::server(
+                    stream,
+                    SockudoConfig::default(),
+                    sockudo_ws::DeflateConfig {
+                        client_max_window_bits: sockudo_ws::DeflateWindowBits::Bits11,
+                        ..Default::default()
+                    },
+                );
+                ws.send(sockudo_ws::protocol::Message::text(
+                    format!("epoch {epoch} ").repeat(100),
+                ))
+                .await
+                .unwrap();
+                connections.push(ws);
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let mut config = reconnect_test_config(port);
+        config.backend = TransportBackend::SockudoCompressed;
+        let (epoch_handler, mut epoch_rx) = channel_epoch_message_handler();
+        let mut inner = WebSocketClientInner::connect_url_with_handler(
+            config,
+            Some(IncomingHandler::Epoch(epoch_handler)),
+            None,
+            None,
+            None,
+            None,
+            InitialConnectOptions::default(),
+        )
+        .await
+        .unwrap();
+        for epoch in 0..2 {
+            if epoch == 1 {
+                inner
+                    .connection_mode
+                    .store(ConnectionMode::Reconnect.as_u8(), Ordering::SeqCst);
+                assert_eq!(
+                    inner.reconnect_with_outcome().await.unwrap(),
+                    ReconnectOutcome::Reconnected,
+                );
+            }
+            let (received_epoch, message) = tokio::time::timeout(TEST_TIMEOUT, epoch_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(received_epoch, epoch);
+            assert_eq!(
+                message,
+                WsMessage::Text(format!("epoch {epoch} ").repeat(100).into())
+            );
+        }
+        server.abort();
+    }
+
     #[rstest]
     #[tokio::test]
     async fn test_inner_drop_invalidates_read_fence_and_aborts_tasks() {
