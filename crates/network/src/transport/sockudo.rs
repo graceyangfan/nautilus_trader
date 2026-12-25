@@ -35,7 +35,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream, StreamExt};
 use sockudo_ws::{
-    HandshakeResult,
+    DeflateConfig, HandshakeResult,
     error::{CloseReason as SockudoCloseReason, Error as SockudoError},
     handshake,
     protocol::Message as SockudoMessage,
@@ -64,6 +64,7 @@ pub(crate) async fn client_handshake_with_headers<S, H>(
     host: &str,
     path: &str,
     extra_headers: H,
+    require_deflate: bool,
 ) -> Result<HandshakeResult, TransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -72,12 +73,13 @@ where
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let key = handshake::generate_key();
+    let extensions = require_deflate.then_some("permessage-deflate; client_max_window_bits");
     let request = handshake::build_request_with_headers(
         host,
         path,
         &key,
         None,
-        None,
+        extensions,
         Some(extra_headers.as_ref()),
     )?;
     // Drop owned header buffers (including ZeroizingHeaders) before awaiting network I/O
@@ -144,6 +146,45 @@ where
             leftover,
         });
     }
+}
+
+/// Parses the server's negotiated RFC 7692 parameters for the client codec.
+pub(crate) fn client_deflate_config(
+    response: Option<&str>,
+) -> Result<DeflateConfig, TransportError> {
+    let invalid =
+        || TransportError::Handshake("invalid or missing permessage-deflate negotiation".into());
+    let params = sockudo_ws::deflate::parse_deflate_offer(response.ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    let window_bits = |bits: &str| {
+        if bits.starts_with('0') || !bits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        bits.parse::<u8>()
+            .ok()
+            .and_then(|bits| bits.try_into().ok())
+            .ok_or_else(invalid)
+    };
+    let mut config = DeflateConfig::default();
+    let mut seen = std::collections::HashSet::new();
+    for (name, value) in params {
+        if !seen.insert(name) {
+            return Err(invalid());
+        }
+
+        match (name, value) {
+            ("server_no_context_takeover", None) => config.server_no_context_takeover = true,
+            ("client_no_context_takeover", None) => config.client_no_context_takeover = true,
+            ("server_max_window_bits", Some(bits)) => {
+                config.server_max_window_bits = window_bits(bits)?;
+            }
+            ("client_max_window_bits", Some(bits)) => {
+                config.client_max_window_bits = window_bits(bits)?;
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    Ok(config)
 }
 
 // Gated on the error variant rather than its message. `HandshakeFailed` means the response parsed
@@ -343,41 +384,44 @@ impl From<SockudoError> for TransportError {
 /// underlying stream is owned and forwarded to via pin projection.
 ///
 /// The underlying stream drives automatic control responses while reading.
-pub struct SockudoTransport<S> {
-    inner: WebSocketStream<S>,
+pub type SockudoTransport<S> = SockudoMessageTransport<WebSocketStream<S>>;
+
+/// Maps Sockudo messages and errors to Nautilus transport types.
+pub struct SockudoMessageTransport<T> {
+    inner: T,
 }
 
-impl<S> SockudoTransport<S> {
+impl<T> SockudoMessageTransport<T> {
     /// Wraps an established Sockudo WebSocket stream.
     #[inline]
     #[must_use]
-    pub const fn new(inner: WebSocketStream<S>) -> Self {
+    pub const fn new(inner: T) -> Self {
         Self { inner }
     }
 
     /// Consumes the adapter and returns the underlying stream.
     #[inline]
-    pub fn into_inner(self) -> WebSocketStream<S> {
+    pub fn into_inner(self) -> T {
         self.inner
     }
 
     /// Borrows the underlying stream.
     #[inline]
-    pub const fn get_ref(&self) -> &WebSocketStream<S> {
+    pub const fn get_ref(&self) -> &T {
         &self.inner
     }
 }
 
-impl<S> std::fmt::Debug for SockudoTransport<S> {
+impl<T> std::fmt::Debug for SockudoMessageTransport<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(SockudoTransport))
             .finish_non_exhaustive()
     }
 }
 
-impl<S> Stream for SockudoTransport<S>
+impl<T> Stream for SockudoMessageTransport<T>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    T: Stream<Item = Result<SockudoMessage, SockudoError>> + Unpin,
 {
     type Item = Result<Message, TransportError>;
 
@@ -391,9 +435,9 @@ where
     }
 }
 
-impl<S> Sink<Message> for SockudoTransport<S>
+impl<T> Sink<Message> for SockudoMessageTransport<T>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    T: Sink<SockudoMessage, Error = SockudoError> + Unpin,
 {
     type Error = TransportError;
 
@@ -564,6 +608,20 @@ mod tests {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, duplex};
 
     use super::*;
+
+    #[rstest]
+    #[case("client_max_window_bits=+11")]
+    #[case("server_max_window_bits=011")]
+    #[case("server_max_window_bits=16")]
+    #[case("client_max_window_bits")]
+    #[case("client_no_context_takeover; client_no_context_takeover")]
+    fn test_reject_invalid_deflate_response(#[case] params: &str) {
+        let response = format!("permessage-deflate; {params}");
+        assert!(matches!(
+            client_deflate_config(Some(&response)),
+            Err(TransportError::Handshake(_))
+        ));
+    }
 
     #[cfg(not(feature = "turmoil"))]
     #[tokio::test]
@@ -895,7 +953,7 @@ mod tests {
             read_http_request(&mut server).await;
         });
 
-        let error = client_handshake_with_headers(&mut client, "localhost", "/", &[])
+        let error = client_handshake_with_headers(&mut client, "localhost", "/", &[], false)
             .await
             .unwrap_err();
         peer.await.unwrap();
@@ -920,7 +978,7 @@ mod tests {
             server.write_all(&response).await.unwrap();
         });
 
-        let error = client_handshake_with_headers(&mut client, "localhost", "/", &[])
+        let error = client_handshake_with_headers(&mut client, "localhost", "/", &[], false)
             .await
             .unwrap_err();
         peer.await.unwrap();
@@ -959,6 +1017,7 @@ mod tests {
             "ws.okx.com:8443",
             "/ws/v5/public-sbe?instId=BTC-USDT",
             &headers,
+            false,
         )
         .await
         .unwrap();
@@ -1003,7 +1062,8 @@ mod tests {
             dropped: Arc::clone(&dropped),
         };
 
-        let handshake = client_handshake_with_headers(&mut client, "example.com", "/ws", observer);
+        let handshake =
+            client_handshake_with_headers(&mut client, "example.com", "/ws", observer, false);
         tokio::pin!(handshake);
 
         assert!(futures_util::poll!(&mut handshake).is_pending());
@@ -1070,7 +1130,7 @@ mod tests {
                 .unwrap();
         });
 
-        let err = client_handshake_with_headers(&mut client, "example.com", "/ws", &[])
+        let err = client_handshake_with_headers(&mut client, "example.com", "/ws", &[], false)
             .await
             .unwrap_err();
 
@@ -1090,7 +1150,7 @@ mod tests {
             server.write_all(b"HTTP/1.1 429\r\n\r\n").await.unwrap();
         });
 
-        let err = client_handshake_with_headers(&mut client, "example.com", "/ws", &[])
+        let err = client_handshake_with_headers(&mut client, "example.com", "/ws", &[], false)
             .await
             .unwrap_err();
 
@@ -1112,9 +1172,10 @@ mod tests {
             server.write_all(&response).await.unwrap();
         });
 
-        let handshake = client_handshake_with_headers(&mut client, "example.com", "/ws", &[])
-            .await
-            .unwrap();
+        let handshake =
+            client_handshake_with_headers(&mut client, "example.com", "/ws", &[], false)
+                .await
+                .unwrap();
 
         assert_eq!(handshake.leftover.as_deref(), Some(extra.as_slice()));
         server_task.await.unwrap();
@@ -1298,6 +1359,7 @@ mod tests {
                 HOST,
                 &format!("/ws?token={PATH_SECRET}"),
                 &[],
+                false,
             )
             .await
             .expect_err("handshake should fail");

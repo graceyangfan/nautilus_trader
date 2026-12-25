@@ -58,7 +58,7 @@ const LIFECYCLE_REPLACEMENT: &str = "nautilus.reconciliation_lifecycle_replaceme
 ///
 /// # Errors
 ///
-/// Returns an error if synthetic report creation fails.
+/// Returns an error if fill projection or synthetic report creation fails.
 pub fn process_mass_status_for_reconciliation(
     mass_status: &ExecutionMassStatus,
     instrument: &InstrumentAny,
@@ -102,7 +102,7 @@ fn process_mass_status_for_reconciliation_inner(
         .and_then(|reports| reports.first())
         .and_then(position_report_to_snapshot);
     let (mut reports, mut snapshots) =
-        extract_instrument_reports(mass_status, instrument_id, venue_position.is_some());
+        extract_instrument_reports(mass_status, instrument_id, venue_position.is_some())?;
 
     // Preserve real history when the report cannot price synthetic recovery
     let Some(venue_position) = venue_position else {
@@ -734,7 +734,7 @@ fn extract_instrument_reports(
     mass_status: &ExecutionMassStatus,
     instrument_id: InstrumentId,
     build_snapshots: bool,
-) -> (ReconciliationResult, Vec<FillSnapshot>) {
+) -> anyhow::Result<(ReconciliationResult, Vec<FillSnapshot>)> {
     let orders = mass_status.order_reports();
 
     let recovers_pending_cancel_fills = build_snapshots
@@ -755,10 +755,32 @@ fn extract_instrument_reports(
                 .and_then(|order| order.order_side);
 
             for fill in fill_reports {
+                let side = side.unwrap_or(fill.order_side);
+                // Simulate net inventory while retaining gross execution quantities in reports
+                let quantity = if let Some(fee) = fill.quantity_commission {
+                    anyhow::ensure!(
+                        side == OrderSide::Buy && fill.order_side == OrderSide::Buy,
+                        "quantity commission requires a BUY into long inventory",
+                    );
+                    anyhow::ensure!(
+                        fee.non_zero() && fill.commission.is_zero(),
+                        "quantity commission requires a positive fee and zero currency commission",
+                    );
+                    let precision = fill.last_qty.precision.max(fee.precision);
+                    let net = fill.last_qty.checked_rescale(precision)
+                        .and_then(|gross| gross.checked_sub(fee.checked_rescale(precision)?))
+                        .filter(Quantity::non_zero)
+                        .ok_or_else(|| anyhow::anyhow!(
+                            "quantity commission net inventory is non-positive or unrepresentable"
+                        ))?;
+                    Decimal::from_str_exact(&net.to_string())?
+                } else {
+                    fill.last_qty.into()
+                };
                 let snapshot = FillSnapshot::new(
                     venue_order_id,
-                    side.unwrap_or(fill.order_side),
-                    fill.last_qty.into(),
+                    side,
+                    quantity,
                     fill.last_px.into(),
                     fill.ts_event.as_u64(),
                 );
@@ -781,7 +803,7 @@ fn extract_instrument_reports(
         lifecycle_replacements: IndexMap::new(),
     };
 
-    (reports, snapshots)
+    Ok((reports, snapshots))
 }
 
 fn extract_instrument_fills(

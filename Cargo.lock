@@ -5234,6 +5234,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "libz-rs-sys"
+version = "0.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae1ae09f984d016f5437f7520c3b3f74347b5999396fd4aac1f6a64924b4eaea"
+dependencies = [
+ "zlib-rs",
+]
+
+[[package]]
 name = "linked-hash-map"
 version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9548,10 +9557,12 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "fastrand",
+ "flate2",
  "futures-core",
  "futures-sink",
  "http",
  "httparse",
+ "libz-rs-sys",
  "parking_lot 0.12.5",
  "pin-project-lite",
  "quanta",

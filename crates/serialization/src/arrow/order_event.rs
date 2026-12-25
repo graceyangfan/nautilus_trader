@@ -289,6 +289,7 @@ const ORDER_FILLED_FIELDS: &[JsonFieldSpec] = &[
     JsonFieldSpec::utf8("position_id", true),
     JsonFieldSpec::utf8("commission", true),
     JsonFieldSpec::utf8_json("info", true),
+    JsonFieldSpec::utf8("quantity_commission", true),
 ];
 
 const ORDER_FILL_VOIDED_FIELDS: &[JsonFieldSpec] = &[
@@ -437,7 +438,10 @@ mod tests {
             },
         },
         identifiers::PositionId,
-        types::{Money, Quantity},
+        types::{
+            Money, Quantity,
+            fixed::{FIXED_PRECISION, check_fixed_precision},
+        },
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -470,6 +474,25 @@ mod tests {
             OrderFilled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
 
         assert_eq!(decoded, vec![event]);
+    }
+
+    #[rstest]
+    fn test_order_filled_quantity_commission_round_trip(mut order_filled: OrderFilled) {
+        let precision = if check_fixed_precision(18).is_ok() {
+            18
+        } else {
+            FIXED_PRECISION
+        };
+        order_filled.commission = Some(Money::zero(order_filled.currency));
+        order_filled.quantity_commission = Some(
+            Quantity::from_decimal_dp(Decimal::new(1, u32::from(precision)), precision).unwrap(),
+        );
+        let metadata = order_filled.metadata();
+        let batch =
+            OrderFilled::encode_batch(&metadata, std::slice::from_ref(&order_filled)).unwrap();
+        let decoded =
+            OrderFilled::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap();
+        assert_eq!(decoded, vec![order_filled]);
     }
 
     #[rstest]

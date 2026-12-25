@@ -75,6 +75,8 @@ pub enum TransportBackend {
     /// `sockudo-ws` backed transport (default; gated on `transport-sockudo` feature).
     #[cfg_attr(feature = "transport-sockudo", default)]
     Sockudo,
+    /// Sockudo transport requiring an RFC 7692 permessage-deflate negotiation.
+    SockudoCompressed,
 }
 
 /// Static configuration for WebSocket client connections.

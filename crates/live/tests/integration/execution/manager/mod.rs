@@ -69,7 +69,7 @@ use nautilus_live::{
     manager::{ExecutionManager, ExecutionManagerConfig, ReconciliationResult},
 };
 use nautilus_model::{
-    accounts::{AccountAny, MarginAccount},
+    accounts::{Account, AccountAny, CashAccount, MarginAccount},
     enums::{
         AccountType, AvgPxReconciliation, ContingencyType, LiquiditySide, OmsType, OrderSide,
         OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,

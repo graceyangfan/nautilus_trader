@@ -962,7 +962,7 @@ pub fn reconcile_fill_report(
         report.trade_id,
     );
 
-    Some(OrderEventAny::Filled(OrderFilled::new(
+    let mut fill = OrderFilled::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -983,7 +983,9 @@ pub fn reconcile_fill_report(
         report.venue_position_id,
         Some(report.commission),
         None,
-    )))
+    );
+    fill.quantity_commission = report.quantity_commission;
+    Some(OrderEventAny::Filled(fill))
 }
 
 fn fill_report_rejected_by_overfill(
@@ -991,7 +993,7 @@ fn fill_report_rejected_by_overfill(
     report: &FillReport,
     allow_overfills: bool,
 ) -> bool {
-    let Some(potential_filled_qty) = order.filled_qty().checked_add(report.last_qty) else {
+    let Some(potential_filled_qty) = order.checked_filled_qty(report.last_qty) else {
         log::warn!(
             "Rejecting fill that overflows Quantity bounds for {}: order.filled_qty={}, fill.last_qty={}",
             order.client_order_id(),

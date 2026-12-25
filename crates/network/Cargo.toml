@@ -30,7 +30,7 @@ turmoil = ["dep:turmoil", "sockudo-ws?/test-util"]
 # default) adds the `sockudo-ws` backend, selectable at runtime via
 # `WebSocketConfig.backend`. Disable via `default-features = false` to drop
 # the sockudo dependency.
-transport-sockudo = ["dep:sockudo-ws"]
+transport-sockudo = ["dep:sockudo-ws", "sockudo-ws/permessage-deflate"]
 
 [package.metadata.docs.rs]
 # Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry

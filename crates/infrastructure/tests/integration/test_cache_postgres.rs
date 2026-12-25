@@ -62,7 +62,10 @@ mod serial_tests {
         },
         orders::{Order, builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
-        types::{Currency, Money, Price, Quantity},
+        types::{
+            Currency, Money, Price, Quantity,
+            fixed::{FIXED_PRECISION, check_fixed_precision},
+        },
     };
     use rust_decimal::Decimal;
     use sqlx::PgPool;
@@ -85,6 +88,15 @@ mod serial_tests {
                  {e}"
             )),
         }
+    }
+
+    fn inventory_fee() -> Quantity {
+        let precision = if check_fixed_precision(18).is_ok() {
+            18
+        } else {
+            FIXED_PRECISION
+        };
+        Quantity::from_decimal_dp(Decimal::new(1, u32::from(precision)), precision).unwrap()
     }
 
     // Clears every table between tests. The cache's own `flush` only removes its trader's rows.
@@ -1021,6 +1033,11 @@ mod serial_tests {
             .info(info.clone())
             .build();
         filled.causation_id = Some(causation_id);
+        assert_event_round_trip(&pool, &OrderEventAny::Filled(filled.clone())).await;
+        filled.event_id = UUID4::new();
+        filled.client_order_id = unique("quantity-fee");
+        filled.commission = Some(Money::zero(currency));
+        filled.quantity_commission = Some(inventory_fee());
         assert_event_round_trip(&pool, &OrderEventAny::Filled(filled)).await;
 
         let mut fill_voided = OrderFillVoidedSpec::builder()
@@ -1094,15 +1111,20 @@ mod serial_tests {
             .await
             .unwrap();
 
+        let mut charged = fill.clone();
+        charged.event_id = UUID4::new();
+        charged.trade_id = TradeId::from("T-910");
+        charged.commission = Some(Money::zero(currency));
+        charged.quantity_commission = Some(inventory_fee());
+        DatabaseQueries::add_position_event(&pool, &charged)
+            .await
+            .unwrap();
+
         let loaded = DatabaseQueries::load_position_events(&pool, &position_id, &fill.trader_id)
             .await
             .unwrap();
 
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].reconciliation, fill.reconciliation);
-        assert_eq!(loaded[0].info, fill.info);
-        assert_eq!(loaded[0].causation_id, fill.causation_id);
-        assert_eq!(loaded[0], fill);
+        assert_eq!(loaded, vec![fill, charged]);
 
         reset_test_database(&database).await;
         database.close().unwrap();

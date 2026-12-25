@@ -2860,6 +2860,11 @@ impl ExecutionEngine {
             return false;
         }
 
+        if apply_position && let Err(e) = self.validate_quantity_commission(&fill, previous) {
+            log::error!("Cannot apply quantity commission: {e}");
+            return false;
+        }
+
         if affects_quantity
             && let Some(position_id) = position_id
             && !self.validate_fill_for_external_position(
@@ -2914,6 +2919,11 @@ impl ExecutionEngine {
                     OrderEventAny::Filled(fill) if fill.trade_id == voided.trade_id => Some(fill),
                     _ => None,
                 });
+
+        if original_fill.is_some_and(|fill| fill.quantity_commission.is_some()) {
+            log::error!("Quantity commission fill voids are unsupported");
+            return false;
+        }
 
         if voided.position_id.is_none() {
             voided.position_id = original_fill.and_then(|fill| fill.position_id);
@@ -3110,6 +3120,11 @@ impl ExecutionEngine {
                 fill.trade_id,
                 position_id
             );
+            return false;
+        }
+
+        if let Err(e) = self.validate_quantity_commission(&fill, None) {
+            log::error!("Cannot apply leg quantity commission: {e}");
             return false;
         }
 
@@ -3578,6 +3593,51 @@ impl ExecutionEngine {
         position_id
     }
 
+    // Reject unsupported inventory fees before mutating or publishing fill state
+    fn validate_quantity_commission(
+        &self,
+        fill: &OrderFilled,
+        previous: Option<&OrderFilled>,
+    ) -> anyhow::Result<()> {
+        let cache = self.cache.borrow();
+        let position = fill
+            .position_id
+            .and_then(|id| cache.position(&id))
+            .filter(|p| !p.is_closed());
+        let restatement = previous.is_some();
+        let previous_quantity_fee =
+            previous.is_some_and(|prior| prior.quantity_commission.is_some());
+        let affects_fee_position = position.as_ref().is_some_and(|p| {
+            (restatement || p.is_long() && fill.is_sell() && fill.last_qty > p.quantity)
+                && p.events
+                    .iter()
+                    .any(|event| event.quantity_commission.is_some())
+        });
+
+        if fill.quantity_commission.is_none() && !previous_quantity_fee && !affects_fee_position {
+            return Ok(());
+        }
+
+        let account = cache
+            .account(&fill.account_id)
+            .ok_or_else(|| anyhow::anyhow!("quantity fee account missing"))?;
+        anyhow::ensure!(
+            account.account_type() == AccountType::Cash && !account.calculated_account_state(),
+            "quantity commission requires a reported cash account"
+        );
+        anyhow::ensure!(!restatement, "quantity fee restatements are unsupported");
+
+        if let Some(position) = position {
+            position.check_quantity_commission(fill)?;
+        } else {
+            let instrument = cache
+                .instrument(&fill.instrument_id)
+                .ok_or_else(|| anyhow::anyhow!("quantity fee instrument missing"))?;
+            Position::new_checked(instrument, fill.clone())?;
+        }
+        Ok(())
+    }
+
     fn validate_fill_for_order(&self, order: &OrderAny, fill: &OrderFilled) -> anyhow::Result<()> {
         if order.is_duplicate_fill(fill) {
             log::warn!(
@@ -3807,34 +3867,28 @@ impl ExecutionEngine {
     }
 
     fn check_overfill(&self, order: &OrderAny, fill: &OrderFilled) -> anyhow::Result<()> {
-        if order.is_fill_report_order() {
-            return Ok(());
-        }
+        let potential_filled = order.checked_filled_qty(fill.last_qty).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Order fill quantity overflowed Quantity raw bounds for {}: {} + {}",
+                order.client_order_id(),
+                order.filled_qty(),
+                fill.last_qty
+            )
+        })?;
 
-        let potential_filled = order
-            .filled_qty()
-            .checked_add(fill.last_qty)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Order fill quantity overflowed Quantity raw bounds for {}: {} + {}",
-                    order.client_order_id(),
-                    order.filled_qty(),
-                    fill.last_qty
-                )
-            })?;
-
-        if potential_filled <= order.quantity() {
+        if order.is_fill_report_order() || potential_filled <= order.quantity() {
             return Ok(());
         }
 
         let quantity_limit = order.pending_fill_quantity_limit();
-
-        let Some(potential_overfill) = potential_filled
-            .checked_sub(quantity_limit)
-            .filter(|overfill| overfill.is_positive())
-        else {
+        if potential_filled <= quantity_limit {
             return Ok(());
-        };
+        }
+        let precision = potential_filled.precision.max(quantity_limit.precision);
+        let potential_overfill = potential_filled
+            .checked_rescale(precision)
+            .and_then(|qty| qty.checked_sub(quantity_limit.checked_rescale(precision)?))
+            .ok_or_else(|| anyhow::anyhow!("Cannot represent overfill at precision {precision}"))?;
 
         if self.config.allow_overfills {
             log::warn!(

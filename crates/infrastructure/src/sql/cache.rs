@@ -560,9 +560,11 @@ async fn check_required_columns(pool: &PgPool) -> Result<(), sqlx::Error> {
             ('order_event', 'is_reopened'),
             ('order_event', 'info'),
             ('order_event', 'causation_id'),
+            ('order_event', 'quantity_commission'),
             ('position_event', 'reconciliation'),
             ('position_event', 'info'),
-            ('position_event', 'causation_id')
+            ('position_event', 'causation_id'),
+            ('position_event', 'quantity_commission')
             UNION ALL
             SELECT * FROM (VALUES
                 ('instrument', 'defi_currency_codes'),

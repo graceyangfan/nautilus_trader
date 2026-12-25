@@ -132,6 +132,7 @@ fn test_glbx_decoded_weekly_option_delivers_one_future_per_contract() {
         reconciliation: false,
         position_id: Some(PositionId::from("OPTION-POSITION")),
         commission: Some(Money::zero(usd)),
+        quantity_commission: None,
         info: None,
         causation_id: None,
     };

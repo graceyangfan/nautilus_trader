@@ -177,6 +177,10 @@ pub trait OrderEvent: 'static + Send {
 
     fn commission(&self) -> Option<Money>;
 
+    fn quantity_commission(&self) -> Option<Quantity> {
+        None
+    }
+
     fn ts_event(&self) -> UnixNanos;
 
     fn ts_init(&self) -> UnixNanos;

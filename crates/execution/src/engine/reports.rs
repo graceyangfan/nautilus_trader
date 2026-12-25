@@ -642,7 +642,7 @@ impl<'a> ReportReconciler<'a> {
             return None;
         }
 
-        let raised_qty = order.filled_qty().checked_add(report.last_qty)?;
+        let raised_qty = order.checked_filled_qty(report.last_qty)?;
         if raised_qty <= order.pending_fill_quantity_limit()
             || !self
                 .engine
