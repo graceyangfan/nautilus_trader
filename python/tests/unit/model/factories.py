@@ -52,6 +52,7 @@ from nautilus_trader.model import VenueOrderId
 
 def make_fill_report(
     instrument_id: InstrumentId,
+    avg_px: Decimal | None = None,
     quantity_commission: Quantity | None = None,
 ) -> object:
     """
@@ -70,6 +71,7 @@ def make_fill_report(
         else Money.from_str("0 USD"),
         quantity_commission=quantity_commission,
         liquidity_side=LiquiditySide.TAKER,
+        avg_px=avg_px,
         ts_event=10,
         ts_init=11,
         client_order_id=ClientOrderId("O-1"),
@@ -183,7 +185,7 @@ def make_order_status_report(instrument_id: InstrumentId, include_optionals: obj
         limit_offset=Decimal("0.0001"),
         trailing_offset=Decimal("0.0002"),
         trailing_offset_type=TrailingOffsetType.PRICE,
-        avg_px=Decimal("1.00005"),
+        avg_px=Decimal("1.00005000000000001230"),
         display_qty=Quantity.from_int(50_000),
         post_only=True,
         reduce_only=False,

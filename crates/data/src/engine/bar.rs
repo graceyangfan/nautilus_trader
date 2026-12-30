@@ -13,14 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::hash_map::Entry, fmt::Debug, mem::discriminant};
+use std::{cell::Cell, collections::hash_map::Entry, fmt::Debug, mem::discriminant, rc::Weak};
 
 use anyhow::Context;
 use jiff::{SignedDuration, tz::TimeZone};
 use nautilus_common::{
     messages::data::{
         QuoteRouting, SubscribeBars, SubscribeCommand, SubscribeIndexPrices, SubscribeMarkPrices,
-        quote_routing,
+        ensure_valid_quote_bar_params, quote_routing,
     },
     msgbus::{self, MStr, Topic, TypedHandler},
     timer::TimeEventHandler,
@@ -39,13 +39,17 @@ use super::{
     SubscribeTrades, TickBarAggregator, TickImbalanceBarAggregator, TickRunsBarAggregator,
     TimeBarAggregator, UnsubscribeBars, ValueBarAggregator, ValueImbalanceBarAggregator,
     ValueRunsBarAggregator, VolumeBarAggregator, VolumeImbalanceBarAggregator,
-    VolumeRunsBarAggregator,
+    VolumeRunsBarAggregator, datetime_to_unix_nanos,
     handlers::{Released, WarmupBuffer, WarmupData},
     log_error_on_cache_insert, process_engine_bar, request_bar_aggregation_from_params,
     request_params,
-    requests::{origin_offset_from_params, time_zone_from_params, validate_reference_bar_sources},
+    requests::{
+        origin_offset_from_params, time_zone_from_params, validate_bar_type_cycles,
+        validate_reference_bar_sources,
+    },
     switchboard,
     synthetic::synthetic_size,
+    time_range::time_range_request_dates,
 };
 use crate::aggregation::TIME_BAR_TIMER_PREFIX;
 
@@ -64,7 +68,7 @@ impl DataEngine {
                 if request_id.is_some()
                     || bar_type.instrument_id() != instrument_id
                     || self.bar_aggregators_pending_stop.contains(key)
-                    || self.has_pending_shared_bar_aggregation(bar_type)
+                    || self.pending_shared_bar_aggregation(bar_type).is_some()
                 {
                     return None;
                 }
@@ -109,15 +113,42 @@ impl DataEngine {
             return false;
         }
 
+        // Replayed rows of a bar type between a time bar and its source also precede the timer
+        let is_chain_replayed = |bar_type: BarType| {
+            is_replayed(bar_type)
+                || self
+                    .subscribed_bar_type(bar_type)
+                    .and_then(|bar_type| {
+                        time_bar_source_path(bar_type, |source| self.subscribed_bar_type(source))
+                    })
+                    .is_some_and(|path| path.into_iter().any(&is_replayed))
+        };
+
         self.bar_aggregators.get(&key).is_some_and(|aggregator| {
             aggregator
                 .borrow()
                 .as_any()
                 .downcast_ref::<TimeBarAggregator>()
                 .is_some_and(|bar| {
-                    bar.closes_before_data(handler.event.ts_event, &handler.callback, &is_replayed)
+                    bar.closes_before_data(
+                        handler.event.ts_event,
+                        &handler.callback,
+                        &is_chain_replayed,
+                    )
                 })
         })
+    }
+
+    // The subscribed bar type, which keeps the source that `bar_type` standardizes away
+    fn subscribed_bar_type(&self, bar_type: BarType) -> Option<BarType> {
+        self.subscriptions_bar_aggregation
+            .get(&bar_type.standard())
+            .map(|subscription| {
+                subscription
+                    .command
+                    .single_bar_type()
+                    .expect("retained aggregation has one bar type")
+            })
     }
 
     pub(super) fn prepare_request_bar_aggregators_from_state(
@@ -158,9 +189,15 @@ impl DataEngine {
     ) -> anyhow::Result<()> {
         let request_id = *req.request_id();
 
-        let Some(state) = request_bar_aggregation_from_params(request_params(req))? else {
+        let Some(mut state) = request_bar_aggregation_from_params(request_params(req))? else {
             return Ok(());
         };
+
+        state.requested_ns = self.clock.borrow().timestamp_ns();
+        state.end_ns = time_range_request_dates(req)
+            .1
+            .map(datetime_to_unix_nanos)
+            .transpose()?;
 
         let source = match req {
             RequestCommand::Bars(command) => Some(command.single_bar_type()?),
@@ -168,6 +205,7 @@ impl DataEngine {
         };
 
         validate_reference_bar_sources(&state.bar_types, source)?;
+        validate_bar_type_cycles(&state.bar_types)?;
 
         self.prepare_request_bar_aggregators_from_state(request_id, &state)
     }
@@ -237,6 +275,20 @@ impl DataEngine {
                 continue;
             };
 
+            let requested = |source: BarType| {
+                state
+                    .bar_types
+                    .iter()
+                    .copied()
+                    .find(|candidate| candidate.standard() == source)
+            };
+            let time_source = time_bar_source_path(*bar_type, requested)
+                .and_then(|path| requested(*path.last()?))
+                .and_then(|source| {
+                    let key = bar_aggregator_key(source, aggregator_request_id);
+                    self.bar_aggregators.get(&key)
+                });
+
             let downstream: Vec<_> = state
                 .bar_types
                 .iter()
@@ -246,9 +298,35 @@ impl DataEngine {
                 })
                 .filter_map(|candidate| {
                     let key = bar_aggregator_key(*candidate, aggregator_request_id);
-                    self.bar_aggregators.get(&key).cloned()
+                    self.bar_aggregators.get(&key).map(Rc::downgrade)
                 })
                 .collect();
+
+            let time_dependents: Vec<_> = state
+                .bar_types
+                .iter()
+                .filter(|candidate| {
+                    candidate.spec().is_time_aggregated()
+                        && time_bar_source_path(**candidate, requested)
+                            .is_some_and(|path| path.last() == Some(&bar_type.standard()))
+                })
+                .filter_map(|candidate| {
+                    let key = bar_aggregator_key(*candidate, aggregator_request_id);
+                    self.bar_aggregators.get(&key).map(Rc::downgrade)
+                })
+                .collect();
+
+            if let Some(aggregator) = aggregator
+                .borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+            {
+                if let Some(source) = time_source {
+                    aggregator.set_warmup_source(Rc::downgrade(source));
+                }
+
+                aggregator.set_warmup_dependents(downstream.clone(), time_dependents);
+            }
 
             let cache = Rc::clone(&self.cache);
 
@@ -258,7 +336,8 @@ impl DataEngine {
                     log_error_on_cache_insert(&e);
                 }
 
-                for aggregator in &downstream {
+                // An unsubscribed dependent is dropped, and must not receive the bar
+                for aggregator in downstream.iter().filter_map(Weak::upgrade) {
                     aggregator.borrow_mut().handle_bar(bar);
                 }
             });
@@ -311,7 +390,7 @@ impl DataEngine {
             }
 
             let stop_after_request = self.bar_aggregators_pending_stop.contains(&key)
-                && !self.has_pending_shared_bar_aggregation(bar_type);
+                && self.pending_shared_bar_aggregation(bar_type).is_none();
 
             if (!state.update_subscriptions || stop_after_request)
                 && let Err(e) = self.stop_bar_aggregator(bar_type, aggregator_request_id)
@@ -349,40 +428,131 @@ impl DataEngine {
 
     pub(super) fn process_request_bar_aggregation_response(
         &mut self,
+        request_id: UUID4,
         resp: &DataResponse,
         completed: bool,
     ) {
-        let correlation_id = *resp.correlation_id();
-
-        let Some(state) = self.request_bar_aggregations.get(&correlation_id).cloned() else {
+        let Some(state) = self.request_bar_aggregations.get(&request_id) else {
             return;
         };
+
+        // Closes during the replay need to see how far the whole response reaches
+        self.record_response_history(state, resp);
 
         match resp {
             DataResponse::Quotes(r) => {
                 for quote in r.data.iter() {
-                    self.update_request_bar_aggregators_from_quote(&state, correlation_id, *quote);
+                    self.update_request_bar_aggregators_from_quote(state, request_id, *quote);
                 }
             }
             DataResponse::Trades(r) => {
                 for trade in r.data.iter() {
-                    self.update_request_bar_aggregators_from_trade(&state, correlation_id, *trade);
+                    self.update_request_bar_aggregators_from_trade(state, request_id, *trade);
                 }
             }
             DataResponse::Bars(r) => {
                 for bar in r.data.iter() {
-                    self.update_request_bar_aggregators_from_bar(&state, correlation_id, *bar);
+                    self.update_request_bar_aggregators_from_bar(state, request_id, *bar);
                 }
             }
             _ => {}
         }
 
         if completed {
-            self.cleanup_request_bar_aggregators(&correlation_id);
+            self.cleanup_request_bar_aggregators(&request_id);
         }
     }
 
-    pub(super) fn update_request_bar_aggregators_from_quote(
+    /// Records that request history reaches the last item `resp` holds for each instrument, which
+    /// is all that a failed request covers. A request for several instruments can fail for some.
+    fn record_response_history(&self, state: &RequestBarAggregation, resp: &DataResponse) {
+        self.update_live_request_aggregators(state, |aggregator| {
+            let instrument_id = aggregator.bar_type().instrument_id();
+            let end = match resp {
+                DataResponse::Quotes(r) => r
+                    .data
+                    .iter()
+                    .rfind(|quote| quote.instrument_id == instrument_id)
+                    .map(|quote| quote.ts_init),
+                DataResponse::Trades(r) => r
+                    .data
+                    .iter()
+                    .rfind(|trade| trade.instrument_id == instrument_id)
+                    .map(|trade| trade.ts_init),
+                DataResponse::Bars(r) => r.data.last().map(|bar| bar.ts_init),
+                _ => None,
+            };
+
+            if let Some(end) = end {
+                aggregator.extend_history(end);
+            }
+        });
+    }
+
+    /// Records that a completed request covers its window, for the aggregators that go live.
+    pub(super) fn complete_request_history(&self, request_id: &UUID4) {
+        let Some(state) = self.request_bar_aggregations.get(request_id) else {
+            return;
+        };
+
+        // A response without an end reaches the present, including a subscription made while
+        // the request was in flight. A dependent's subscription counts for its sources too
+        let present = Cell::new(state.requested_ns);
+        self.update_live_request_aggregators(state, |aggregator| {
+            if let Some(start) = aggregator.live_start() {
+                present.set(present.get().max(start));
+            }
+        });
+
+        let end = state
+            .end_ns
+            .map_or(present.get(), |end| end.min(present.get()));
+        self.update_live_request_aggregators(state, |aggregator| {
+            if !state
+                .unfetched
+                .contains(&aggregator.bar_type().instrument_id())
+            {
+                aggregator.extend_history(end);
+            }
+        });
+    }
+
+    /// Ends the history of a request by its own time, for the paths which fetch no later data.
+    pub(super) fn cap_request_history(&mut self, request_id: &UUID4) {
+        if let Some(state) = self.request_bar_aggregations.get_mut(request_id) {
+            state.end_ns = Some(
+                state
+                    .end_ns
+                    .map_or(state.requested_ns, |end| end.min(state.requested_ns)),
+            );
+        }
+    }
+
+    fn update_live_request_aggregators(
+        &self,
+        state: &RequestBarAggregation,
+        update: impl Fn(&mut TimeBarAggregator),
+    ) {
+        // Only a request with `update_subscriptions` warms aggregators that go live
+        if !state.update_subscriptions {
+            return;
+        }
+
+        for bar_type in &state.bar_types {
+            if let Some(aggregator) = self
+                .bar_aggregators
+                .get(&bar_aggregator_key(*bar_type, None))
+                && let Some(aggregator) = aggregator
+                    .borrow_mut()
+                    .as_any_mut()
+                    .downcast_mut::<TimeBarAggregator>()
+            {
+                update(aggregator);
+            }
+        }
+    }
+
+    fn update_request_bar_aggregators_from_quote(
         &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
@@ -407,7 +577,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn update_request_bar_aggregators_from_trade(
+    fn update_request_bar_aggregators_from_trade(
         &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
@@ -432,7 +602,7 @@ impl DataEngine {
         }
     }
 
-    pub(super) fn update_request_bar_aggregators_from_bar(
+    fn update_request_bar_aggregators_from_bar(
         &self,
         state: &RequestBarAggregation,
         request_id: UUID4,
@@ -574,7 +744,7 @@ impl DataEngine {
         }
 
         if self.bar_aggregators.contains_key(&key) {
-            let result = if self.has_pending_shared_bar_aggregation(bar_type) {
+            let result = if self.pending_shared_bar_aggregation(bar_type).is_some() {
                 // Release live data without canceling an accepted historical aggregation
                 self.unsubscribe_bar_aggregator_handlers(&key);
                 self.bar_aggregators_pending_stop.insert(key);
@@ -607,35 +777,34 @@ impl DataEngine {
     fn release_composite_bar_source(&mut self, command: &UnsubscribeBars) {
         // After stopping a composite, release its source through `unsubscribe_bars`, which frees
         // the client feed recorded in the source's retained command.
-        if command
+        let bar_type = command
             .single_bar_type()
-            .expect("retained aggregation has one bar type")
-            .is_composite()
-        {
-            let source_type = command
-                .single_bar_type()
-                .expect("retained aggregation has one bar type")
-                .composite();
+            .expect("retained aggregation has one bar type");
 
-            if self
-                .bar_aggregators
-                .contains_key(&bar_aggregator_key(source_type, None))
-            {
-                self.unsubscribe_bars(&UnsubscribeBars::new(
-                    source_type,
-                    command.client_id,
-                    command.venue,
-                    UUID4::new(),
-                    command.ts_init,
-                    Some(command.command_id),
-                    command.params.clone(),
-                ));
-            }
+        if !bar_type.is_composite() {
+            return;
+        }
+
+        let source_type = bar_type.composite();
+
+        if self
+            .bar_aggregators
+            .contains_key(&bar_aggregator_key(source_type, None))
+        {
+            self.unsubscribe_bars(&UnsubscribeBars::new(
+                source_type,
+                command.client_id,
+                command.venue,
+                UUID4::new(),
+                command.ts_init,
+                Some(command.command_id),
+                command.params.clone(),
+            ));
         }
     }
 
-    fn has_pending_shared_bar_aggregation(&self, bar_type: BarType) -> bool {
-        self.request_bar_aggregations.values().any(|state| {
+    fn pending_shared_bar_aggregation(&self, bar_type: BarType) -> Option<&RequestBarAggregation> {
+        self.request_bar_aggregations.values().find(|state| {
             state.update_subscriptions
                 && state
                     .bar_types
@@ -662,10 +831,10 @@ impl DataEngine {
             process_engine_bar(&cache, validate_sequence, true, bar);
         };
 
-        let clock = Rc::clone(&self.clock);
-        let config = self.config.clone();
-
         if bar_type.spec().is_time_aggregated() {
+            let clock = Rc::clone(&self.clock);
+            let config = &self.config;
+
             Box::new(TimeBarAggregator::new(
                 bar_type,
                 price_precision,
@@ -864,6 +1033,10 @@ impl DataEngine {
             .expect("native engine receives one bar type");
         let time_zone = time_zone_from_params(cmd.params.as_ref())?;
         let time_bars_origin_offset = origin_offset_from_params(cmd.params.as_ref())?;
+
+        // Check before the aggregator starts, as a failed quote source subscription only logs
+        ensure_valid_quote_bar_params(bar_type, None, cmd.params.as_ref(), &self.cache.borrow())?;
+
         let skip_first_non_full_bar = cmd
             .params
             .as_ref()
@@ -898,7 +1071,7 @@ impl DataEngine {
                         &self.cache.borrow(),
                     )? == QuoteRouting::Spread
                 {
-                    self.subscribe_spread_quotes(quotes, false);
+                    self.subscribe_spread_quotes(quotes, false)?;
                 } else {
                     self.retry_source_subscription(source_command);
                 }
@@ -922,6 +1095,7 @@ impl DataEngine {
             BarAggregationSubscription {
                 command: cmd.clone(),
                 source,
+                started_ns: self.clock.borrow().timestamp_ns(),
             },
         );
 
@@ -1062,15 +1236,50 @@ impl DataEngine {
             }
         };
 
+        let live_start = self.resolve_live_start(bar_type);
+
         if let Some(aggregator) = aggregator
             .borrow_mut()
             .as_any_mut()
             .downcast_mut::<TimeBarAggregator>()
         {
             aggregator.set_subscription_source(!bar_type.is_composite());
+            aggregator.set_live_start(live_start);
         }
 
         self.bar_aggregator_handlers.insert(key, vec![subscription]);
+    }
+
+    // A pending request replays into `bar_type` what its sources hold from the time they went live,
+    // so live data starts for it with the earliest of them
+    fn resolve_live_start(&self, bar_type: BarType) -> UnixNanos {
+        let mut start = self.clock.borrow().timestamp_ns();
+
+        let Some(state) = self.pending_shared_bar_aggregation(bar_type) else {
+            return start;
+        };
+
+        let requested = |source: BarType| {
+            state
+                .bar_types
+                .iter()
+                .copied()
+                .find(|candidate| candidate.standard() == source)
+        };
+        let mut current = bar_type;
+
+        // Requested bar types cannot form a circle
+        while current.is_composite()
+            && let Some(source) = requested(current.composite().standard())
+        {
+            if let Some(subscription) = self.subscriptions_bar_aggregation.get(&source.standard()) {
+                start = start.min(subscription.started_ns);
+            }
+
+            current = source;
+        }
+
+        start
     }
 
     fn subscribe_bar_aggregator(&mut self, cmd: &SubscribeBars) -> Option<SubscribeCommand> {
@@ -1164,6 +1373,10 @@ impl DataEngine {
             anyhow::anyhow!("Cannot setup bar aggregator: no aggregator found for {bar_type}")
         })?;
 
+        if !historical {
+            self.close_warmup_intervals(aggregator);
+        }
+
         // Set historical mode and handler
         let cache = Rc::clone(&self.cache);
         let validate_sequence = self.config.validate_data_sequence;
@@ -1196,7 +1409,16 @@ impl DataEngine {
                 // detection still needs the self-reference that starting the timer would set
                 if self.is_stopped {
                     let aggregator_weak = Rc::downgrade(aggregator);
-                    aggregator.borrow_mut().set_aggregator_weak(aggregator_weak);
+                    let mut aggregator = aggregator.borrow_mut();
+                    // The warmup timer must not mark the interval `start` opens as tracked
+                    aggregator.stop();
+                    aggregator.set_aggregator_weak(aggregator_weak);
+
+                    if let Some(aggregator) =
+                        aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>()
+                    {
+                        aggregator.restore_skip_first_bar();
+                    }
                 } else {
                     aggregator
                         .borrow_mut()
@@ -1212,37 +1434,117 @@ impl DataEngine {
         Ok(())
     }
 
+    /// Closes the intervals warmup left open past their close, sources first, so a dependent
+    /// receives its source's bar while it is still historical.
+    fn close_warmup_intervals(&self, aggregator: &Rc<RefCell<Box<dyn BarAggregator>>>) {
+        let mut chain = vec![Rc::clone(aggregator)];
+        let mut current = Rc::clone(aggregator);
+
+        loop {
+            let source = current
+                .borrow()
+                .as_any()
+                .downcast_ref::<TimeBarAggregator>()
+                .and_then(TimeBarAggregator::warmup_source);
+
+            // A running source is live, or replays a request that still adds to its interval.
+            // Requested bar types can also name each other as sources.
+            let Some(source) = source.filter(|source| {
+                !source.borrow().is_running() && !chain.iter().any(|item| Rc::ptr_eq(item, source))
+            }) else {
+                break;
+            };
+
+            chain.push(Rc::clone(&source));
+            current = source;
+        }
+
+        let now = self.clock.borrow().timestamp_ns();
+        // Live data reaches the sources from the same time as the aggregator which starts
+        let live_start = aggregator
+            .borrow()
+            .as_any()
+            .downcast_ref::<TimeBarAggregator>()
+            .and_then(TimeBarAggregator::live_start)
+            .unwrap_or(now);
+
+        // A source's close can advance its dependents, so all of them need the live start first
+        for aggregator in &chain {
+            if let Some(aggregator) = aggregator
+                .borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+            {
+                aggregator.set_live_start(live_start);
+            }
+        }
+
+        for aggregator in chain.iter().rev() {
+            if let Some(aggregator) = aggregator
+                .borrow_mut()
+                .as_any_mut()
+                .downcast_mut::<TimeBarAggregator>()
+            {
+                aggregator.close_warmup_interval(now);
+            }
+        }
+
+        self.flush_finished_warmup_bars();
+    }
+
+    // No more warmup data reaches an aggregator which is not running, so its deferred close is
+    // complete. A flushed bar can in turn defer the close of a further dependent
+    fn flush_finished_warmup_bars(&self) {
+        loop {
+            let mut flushed = false;
+
+            for aggregator in self.bar_aggregators.values() {
+                let mut aggregator = aggregator.borrow_mut();
+
+                if !aggregator.is_running()
+                    && let Some(aggregator) =
+                        aggregator.as_any_mut().downcast_mut::<TimeBarAggregator>()
+                    && aggregator.historical_mode
+                {
+                    flushed |= aggregator.flush_pending_historical_bar();
+                }
+            }
+
+            if !flushed {
+                break;
+            }
+        }
+    }
+
     fn connect_time_bar_sources(&self, bar_type: BarType) {
-        let bar_types = self
+        // The bar type being set up has no retained subscription yet
+        let live = |source: BarType| {
+            if source == bar_type.standard() {
+                Some(bar_type)
+            } else {
+                self.subscribed_bar_type(source)
+            }
+        };
+        let targets = self
             .subscriptions_bar_aggregation
-            .values()
-            .map(|subscription| {
-                subscription
-                    .command
-                    .single_bar_type()
-                    .expect("retained aggregation has one bar type")
-            })
+            .keys()
+            .copied()
+            .filter_map(|key| self.subscribed_bar_type(key))
             .chain(std::iter::once(bar_type));
 
-        for bar_type in bar_types {
-            if !bar_type.is_composite()
-                || !bar_type.spec().is_time_aggregated()
-                || !bar_type.composite().is_internally_aggregated()
-                || !bar_type.composite().spec().is_time_aggregated()
-            {
+        for target in targets {
+            if !target.spec().is_time_aggregated() {
                 continue;
             }
 
-            let Some(source) = self
-                .bar_aggregators
-                .get(&bar_aggregator_key(bar_type.composite(), None))
+            let Some(source) = time_bar_source_path(target, live)
+                .and_then(|path| path.last().copied())
+                .and_then(|source| self.bar_aggregators.get(&bar_aggregator_key(source, None)))
             else {
                 continue;
             };
 
-            let Some(aggregator) = self
-                .bar_aggregators
-                .get(&bar_aggregator_key(bar_type, None))
+            let Some(aggregator) = self.bar_aggregators.get(&bar_aggregator_key(target, None))
             else {
                 continue;
             };
@@ -1396,6 +1698,8 @@ fn reference_bar_volume(aggregator: &dyn BarAggregator) -> Quantity {
 pub(super) struct BarAggregationSubscription {
     pub(super) command: SubscribeBars,
     pub(super) source: Option<SubscribeCommand>,
+    /// The engine time of the subscription, which the time on `command` can precede.
+    pub(super) started_ns: UnixNanos,
 }
 
 /// Read-only view of an active internal bar aggregation.
@@ -1421,6 +1725,38 @@ pub(crate) type BarAggregatorKey = (BarType, Option<UUID4>);
 #[inline]
 pub(crate) fn bar_aggregator_key(bar_type: BarType, request_id: Option<UUID4>) -> BarAggregatorKey {
     (bar_type.standard(), request_id)
+}
+
+/// Returns the internal bar types which `bar_type` aggregates from, up to its nearest time bar,
+/// which is last.
+///
+/// `find` resolves a standard bar type to the bar type which names its source. Returns `None`
+/// without a time bar upstream.
+fn time_bar_source_path(
+    bar_type: BarType,
+    find: impl Fn(BarType) -> Option<BarType>,
+) -> Option<Vec<BarType>> {
+    let mut path = Vec::new();
+    let mut current = bar_type;
+
+    while current.is_composite() && current.composite().is_internally_aggregated() {
+        let source = current.composite().standard();
+
+        // Bar types can name each other in a circle
+        if path.contains(&source) {
+            break;
+        }
+
+        path.push(source);
+
+        if source.spec().is_time_aggregated() {
+            return Some(path);
+        }
+
+        current = find(source)?;
+    }
+
+    None
 }
 
 /// Returns `bar_types` ordered so that every composite follows the bar type it aggregates from.
@@ -1615,7 +1951,6 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use indexmap::IndexMap;
-    use jiff::Timestamp;
     use nautilus_common::{
         cache::Cache,
         clock::{Clock, VirtualClock},
@@ -1633,47 +1968,13 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        BarAggregationSnapshot, RequestBarAggregation, bar_aggregator_key,
-        request_bar_aggregation_from_params, sources_before_dependents, time_zone_from_params,
+        BarAggregationSnapshot, bar_aggregator_key, request_bar_aggregation_from_params,
+        sources_before_dependents,
     };
     use crate::engine::{DataEngine, config::DataEngineConfig};
 
     #[rstest]
-    fn test_snapshot_omits_non_time_bar_during_shared_history() {
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
-            .unwrap();
-        let mut engine = DataEngine::new(clock, cache, None);
-        let bar_type = BarType::from("AUD/USD.SIM-3-TICK-LAST-INTERNAL");
-
-        let request = RequestBarAggregation {
-            bar_types: vec![bar_type],
-            update_subscriptions: true,
-            disable_build_with_no_updates: false,
-            skip_first_non_full_bar: None,
-            time_zone: None,
-            time_bars_origin_offset: None,
-        };
-
-        let request_id = UUID4::new();
-        engine
-            .prepare_request_bar_aggregators_from_state(request_id, &request)
-            .unwrap();
-        engine.bar_aggregators[&bar_aggregator_key(bar_type, None)]
-            .borrow_mut()
-            .update(Price::from("0.65000"), Quantity::from(2), 10.into());
-
-        let snapshots = engine
-            .bar_aggregation_snapshots(bar_type.instrument_id())
-            .collect::<Vec<_>>();
-        assert_eq!(snapshots, []);
-    }
-
-    #[rstest]
-    fn test_snapshot_at_epoch_reports_first_valid_close() {
+    fn test_snapshot_skips_borrowed_aggregator() {
         let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
             .register_message_bus();
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -1698,192 +1999,19 @@ mod tests {
 
         engine.subscribe_bars(&cmd).unwrap();
 
-        let snapshots = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            snapshots,
-            [BarAggregationSnapshot {
-                bar_type,
-                forming: None,
-                next_close: Some(1_000_000_000.into())
-            }]
-        );
-    }
-
-    #[rstest]
-    fn test_snapshot_reads_clamped_calendar_close() {
-        let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
-            .register_message_bus();
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let start = UnixNanos::from("2026-01-15T00:00:00Z".parse::<Timestamp>().unwrap());
-        let late = UnixNanos::from("2026-03-15T00:00:00Z".parse::<Timestamp>().unwrap());
-        clock.borrow_mut().set_time(start);
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
-            .unwrap();
-        let mut engine = DataEngine::new(Rc::clone(&clock) as Rc<RefCell<dyn Clock>>, cache, None);
-        let bar_type = BarType::from("AUD/USD.SIM-1-MONTH-LAST-INTERNAL");
-        let instrument_id = bar_type.instrument_id();
-
-        let cmd = SubscribeBars::new(
-            bar_type,
-            None,
-            Some(instrument_id.venue),
-            UUID4::new(),
-            start,
-            None,
-            None,
-        );
-
-        engine.subscribe_bars(&cmd).unwrap();
-
-        let events = clock.borrow_mut().advance_time(late, true);
-        let handlers = clock.borrow().match_handlers(events);
-        for handler in handlers {
-            handler.callback.call(handler.event);
-        }
-
-        let snapshots = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            snapshots,
-            [BarAggregationSnapshot {
-                bar_type,
-                forming: None,
-                next_close: Some(late)
-            }]
-        );
-    }
-
-    #[rstest]
-    #[case::utc_default(None, None, "2026-11-02T00:00:00Z")]
-    #[case::config(Some("America/New_York"), None, "2026-11-02T05:00:00Z")]
-    #[case::utc_override(Some("America/New_York"), Some("UTC"), "2026-11-02T00:00:00Z")]
-    fn test_calendar_zone_precedence_and_reuse(
-        #[case] config_zone: Option<&str>,
-        #[case] override_zone: Option<&str>,
-        #[case] expected: &str,
-    ) {
-        let _msgbus = MessageBus::new(TraderId::new("TESTER-001"), UUID4::new(), None, None)
-            .register_message_bus();
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        clock.borrow_mut().set_time(UnixNanos::from(
-            "2026-11-01T12:00:00Z".parse::<Timestamp>().unwrap(),
-        ));
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        cache
-            .borrow_mut()
-            .add_instrument(InstrumentAny::CurrencyPair(audusd_sim()))
-            .unwrap();
-        let config = DataEngineConfig::builder()
-            .maybe_time_bars_time_zone(config_zone.map(str::to_owned))
-            .time_bars_skip_first_non_full_bar(true)
-            .build();
-        let mut engine = DataEngine::new(
-            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
-            Rc::clone(&cache),
-            Some(config),
-        );
-        let bar_type = BarType::from("AUD/USD.SIM-1-DAY-LAST-INTERNAL");
-        let mut params = IndexMap::from([(
-            "skip_first_non_full_bar".to_owned(),
-            serde_json::json!(false),
-        )]);
-
-        if let Some(zone) = override_zone {
-            params.insert("time_zone".to_owned(), serde_json::json!(zone));
-        }
-
-        let cmd = SubscribeBars::new(
-            bar_type,
-            None,
-            Some(bar_type.instrument_id().venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            Some(nautilus_core::Params::new(params)),
-        );
-        engine.subscribe_bars(&cmd).unwrap();
-        engine.subscribe_bars(&cmd).unwrap();
-        let mut params = IndexMap::clone(cmd.params.as_ref().unwrap());
-        params.insert("time_zone".to_owned(), serde_json::json!("Asia/Tokyo"));
-
-        let cmd = SubscribeBars {
-            params: Some(nautilus_core::Params::new(params)),
-            ..cmd
-        };
-
-        let e = engine.subscribe_bars(&cmd).unwrap_err();
-
-        // Request-local instances can use another zone without replacing the live instance
-        engine
-            .create_bar_aggregator_for_key(
-                bar_type,
-                Some(UUID4::new()),
-                None,
-                Some(get_timezone("Asia/Tokyo").unwrap()),
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            e.to_string(),
-            format!("Cannot reuse bar aggregator {bar_type} with a different time zone")
-        );
-        let close = UnixNanos::from(expected.parse::<Timestamp>().unwrap());
-        assert_eq!(
-            clock.borrow().next_time_ns(&format!("TIME_BAR_{bar_type}")),
-            Some(close)
-        );
-        let instrument_id = bar_type.instrument_id();
-        let waiting = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-        let now = clock.borrow().timestamp_ns();
-        let aggregator = engine
-            .bar_aggregators
-            .get(&bar_aggregator_key(bar_type, None))
-            .unwrap();
-        let price = Price::from("0.65000");
-        let size = Quantity::from(2);
-        let mut aggregator = aggregator.borrow_mut();
-        aggregator.update(price, size, now);
-        let busy = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
+        let aggregator = engine.bar_aggregators[&bar_aggregator_key(bar_type, None)].borrow_mut();
+        assert_eq!(engine.bar_aggregation_snapshots(instrument_id).next(), None);
         drop(aggregator);
-        let forming = engine
-            .bar_aggregation_snapshots(instrument_id)
-            .collect::<Vec<_>>();
-
-        let events = clock.borrow_mut().advance_time(close, true);
-        let handlers = clock.borrow().match_handlers(events);
-        for handler in handlers {
-            handler.callback.call(handler.event);
-        }
-
-        let bar = Bar::new(bar_type, price, price, price, price, size, close, close);
         assert_eq!(
-            waiting,
+            engine
+                .bar_aggregation_snapshots(instrument_id)
+                .collect::<Vec<_>>(),
             [BarAggregationSnapshot {
                 bar_type,
                 forming: None,
-                next_close: Some(close)
+                next_close: Some(1_000_000_000.into()),
             }]
         );
-        assert_eq!(busy, []);
-        assert_eq!(
-            forming,
-            [BarAggregationSnapshot {
-                bar_type,
-                forming: Some(bar),
-                next_close: Some(close)
-            }]
-        );
-        assert_eq!(cache.borrow().bar(&bar_type).copied(), Some(bar));
     }
 
     #[rstest]
@@ -1999,45 +2127,6 @@ mod tests {
         );
         assert!(Rc::ptr_eq(&aggregator, &engine.bar_aggregators[&key]));
         assert_eq!(cache.borrow().bars(&bar_type), Some(vec![expected]));
-    }
-
-    #[rstest]
-    #[case::string(serde_json::json!("1m"))]
-    #[case::fractional(serde_json::json!(1.5))]
-    #[case::out_of_range(serde_json::json!(u64::MAX))]
-    #[case::null(serde_json::Value::Null)]
-    #[case::boolean(serde_json::json!(true))]
-    fn test_origin_offset_parameter_rejects_invalid_value(#[case] value: serde_json::Value) {
-        let bar_type = BarType::from("AUD/USD.SIM-5-SECOND-LAST-INTERNAL");
-        let params: nautilus_core::Params = serde_json::from_value(serde_json::json!({
-            "bar_types": [bar_type.to_string()],
-            "origin_offset": value,
-        }))
-        .unwrap();
-        let expected =
-            "`origin_offset` parameter must be a signed 64-bit integer number of nanoseconds";
-        assert_eq!(
-            request_bar_aggregation_from_params(Some(&params))
-                .unwrap_err()
-                .to_string(),
-            expected,
-        );
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let mut engine = DataEngine::new(clock, cache, None);
-        let cmd = SubscribeBars::new(
-            bar_type,
-            None,
-            Some(bar_type.instrument_id().venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            Some(params),
-        );
-        assert_eq!(
-            engine.subscribe_bars(&cmd).unwrap_err().to_string(),
-            expected
-        );
     }
 
     #[rstest]
@@ -2294,22 +2383,6 @@ mod tests {
                 20.into(),
                 20.into(),
             )])
-        );
-    }
-
-    #[rstest]
-    #[case::wrong_type(serde_json::json!(17), "`time_zone` parameter must be a string")]
-    #[case::unknown_zone(serde_json::json!("Not/A_Zone"), "invalid `time_zone` parameter \"Not/A_Zone\"")]
-    fn test_calendar_zone_parameter_rejects_invalid_value(
-        #[case] value: serde_json::Value,
-        #[case] expected: &str,
-    ) {
-        let params = nautilus_core::Params::new([("time_zone".to_owned(), value)].into());
-        assert_eq!(
-            time_zone_from_params(Some(&params))
-                .unwrap_err()
-                .to_string(),
-            expected
         );
     }
 

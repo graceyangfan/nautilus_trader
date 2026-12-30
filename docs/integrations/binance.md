@@ -113,6 +113,9 @@ The integration includes several custom data types:
 - `BinanceFuturesOpenInterest`: Current Futures open interest snapshot (request only).
 - `BinanceFuturesOpenInterestHist`: Futures open interest history for a period (request only).
 
+Spot accepts `BinanceBar` custom data requests. Futures also accepts both
+[open interest types](#futures-open-interest). Both clients refuse requests for other custom data types.
+
 See the Binance [API Reference](/docs/python-api-latest/adapters/binance.html) for full definitions.
 
 `BinanceBar`, `BinanceFuturesTicker`, `BinanceFuturesOpenInterest`, and
@@ -276,7 +279,7 @@ then warns and sends `GTC`, while Nautilus cancels the order at its local expiry
 | Order Modification | ✓    | ✓            | ✓            | Price and quantity for `LIMIT` orders only. |
 | OCO Orders         | ✓    | -            | -            | Spot OCO submitted via `orderList/oco`.     |
 | Bracket Orders     | -    | -            | -            | *Planned*. Currently denied at submission.  |
-| Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty` from `display_qty`.       |
+| Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty`, if `display_qty` < size. |
 
 The adapter denies in-place trigger price changes locally and emits `OrderModifyDenied`.
 To change the trigger price, cancel the conditional order and wait for confirmation
@@ -540,8 +543,8 @@ cancellations, expirations, and other terminal states.
 ### Order parameters
 
 Customize individual orders by supplying a `params` dictionary when calling
-`Strategy.submit_order` (Python) or setting `Params` on a `SubmitOrder`
-command (Rust). The Binance execution clients recognize:
+`Strategy.submit_order` (Python) or passing `Params` via `submit_order_with` (Rust). The Binance
+execution clients recognize:
 
 | Parameter        | Type   | Products          | Purpose                                          | Restrictions                                                                              |
 | ---------------- | ------ | ----------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -636,7 +639,7 @@ that meet its trading rules.
 use nautilus_core::params::Params;
 
 let params = Params::new([("rpi".to_string(), true.into())].into());
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
 ```
 
 ```python tab="Python"
@@ -683,8 +686,11 @@ minimum quantity, maximum quantity, and notional checks as an ordinary order. Pa
 position ID when submitting the order so the risk engine can verify that the exit reduces it.
 
 ```rust tab="Rust"
-let params = Params::from([("close_position", true.into())]);
-self.submit_order(order, Some(position.id), None, Some(params))?;
+let params = Params::new([("close_position".to_string(), true.into())].into());
+self.submit_order_with(order)
+    .position_id(position.id)
+    .params(params)
+    .call()?;
 ```
 
 ```python tab="Python"
@@ -867,10 +873,18 @@ rejects concurrent L1 and L2 subscriptions for the same instrument.
 
 ### Snapshot requests
 
-Explicit order-book snapshot requests are supported separately from subscription synchronization:
+An explicit order-book snapshot request fetches a single book over REST. The adapter rejects
+explicit depths outside the following limits.
 
-- **Spot**: Depths in [1, 5000].
-- **Futures**: Depths 5, 10, 20, 50, 100, 500, or 1000.
+- Global Spot accepts depths in [1, 7500] per side on Live, Testnet, and Demo.
+- Binance US Spot accepts depths in [1, 5000] per side.
+- Futures accepts depths 5, 10, 20, 50, 100, 500, or 1000.
+
+Binance uses a limit of 100 levels per side if you omit the Spot depth.
+Binance returns fewer levels when the book has fewer prices.
+
+See the venue's [Global Spot depth limits and weights](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#order-book)
+and [Binance US depth limits and weights](https://docs.binance.us/#get-order-book-depth).
 
 ### Snapshot synchronization and recovery
 
@@ -922,14 +936,17 @@ the next diff.
 Snapshot requests draw on a per-client share of the venue request-weight budget, so a burst of
 resyncs, such as after a reconnect, waits for budget instead of exceeding it:
 
-| Product | Snapshot budget  | Burst (half the budget) | Full snapshot cost |
-| ------- | ---------------- | ----------------------- | ------------------ |
-| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)  |
-| Futures | 1,200 per minute | 600                     | 20 (1000 levels)   |
+| Product | Snapshot budget  | Burst (half the budget) | Default recovery snapshot cost |
+| ------- | ---------------- | ----------------------- | ------------------------------ |
+| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)              |
+| Futures | 1,200 per minute | 600                     | 20 (1000 levels)               |
+
+Futures recovery cost scales with the configured diff-depth subscription depth.
 
 - Waiting for the first snapshot-pacer reservation does not consume recovery attempts or the 180-second budget.
   After that reservation, REST quota and cooldown waits count against the snapshot timeout.
-- Explicit snapshot requests draw on the same budget.
+- Explicit snapshot requests draw on the same budget. A Global Spot request for [5001, 7500] levels
+  costs 500 per attempt.
 - Each HTTP attempt, including retries, spends snapshot weight immediately before transmission.
   Queued reservations do not accumulate send credit during a cooldown. An unsent attempt releases its
   reservation on cancellation, timeout, or failure.
@@ -1016,14 +1033,37 @@ tick counts and trade IDs differ between the two settings. The adapter skips ins
 and zero-quantity `NA` messages, which the aggregate stream does not include. Spot and COIN-M
 clients reject the option.
 
-Historical trade requests without bounds use the recent-trades endpoint. A request with time bounds uses
-aggregate trades and accepts at most 1000 records, so the source follows the request rather than a config
-option. Spot passes the supplied bounds to `/api/v3/aggTrades`. Futures requires each supplied bound to be
-within the last 48 hours. When both are supplied, the range must be shorter than one hour.
+Historical trade requests accept a limit of up to 1000 records. Requests without time bounds use the
+recent-trades endpoint. Supplying either bound selects aggregate trades. The `use_usdm_raw_trades`
+option applies only to subscriptions.
 
-Historical core bar requests accept externally aggregated time bars and use the corresponding venue kline
-endpoint. Internally aggregated bars are built by the `DataEngine` from raw trade, quote, or source-bar
-responses through the `bar_types` request parameter. The Binance data client does not aggregate them.
+Spot passes the supplied bounds to `/api/v3/aggTrades`. On Futures, each supplied bound can be at most
+48 hours old. When both Futures bounds are supplied, the range must be shorter than one hour.
+
+Historical trades use the venue event time for both `ts_event` and `ts_init`. The response has its own
+`ts_init` from the adapter clock.
+
+Each accepted request completes once with its original request ID. Success returns a trade batch, which
+is empty if no trades match. An error or cancellation completes the request with a failure.
+
+Historical core `Bar` and custom `BinanceBar` requests require externally aggregated `LAST` time bars
+and use the corresponding venue kline endpoint. Internally aggregated bars are built by the `DataEngine`
+from raw trade, quote, or source-bar responses through the `bar_types` request parameter. The Binance
+data client does not aggregate them.
+
+Historical `Bar` and `BinanceBar` rows keep the venue's inclusive kline close time as `ts_event`.
+The row's `ts_init` marks the exact close boundary, one microsecond after `ts_event` for SBE REST
+and one millisecond after `ts_event` for JSON REST. The Global Spot data client uses SBE for historical
+klines in either WebSocket mode. Binance US Spot and Binance Futures use JSON.
+
+A row is eligible when its `ts_init` is at or before the adapter clock and within any supplied inclusive
+request bounds. The response has its own `ts_init` from the adapter clock.
+
+The maximum request `limit` is 1000 on Spot and 1500 on USD-M and COIN-M Futures. The client refuses
+requests that exceed the limit or arrive during shutdown. Each accepted request completes once with its
+original request ID. A successful response contains only closed klines and is empty if none match.
+Fetch errors, decode errors, and cancellation complete the request with a failure. If row conversion
+fails partway through a batch, the failure includes the usable closed klines converted before the error.
 
 ## Binance specific data
 
@@ -1160,7 +1200,7 @@ restores active per-symbol streams after all-market is unsubscribed.
 
 ### Futures open interest
 
-Open interest is request-only. The Futures data client has no open interest subscription. Both types require
+Open interest is request-only. Both types require
 `instrument_id` metadata, and `BinanceFuturesOpenInterestHist` also requires a Binance `period` string such as
 `"5m"`:
 
@@ -1196,6 +1236,13 @@ and its notional value for one bucket. COIN-M history is keyed by pair and contr
 the adapter derives from the symbol for perpetuals and from the cached instrument definition for
 delivery contracts.
 
+Historical requests accept an optional `limit` of up to 500 rows. The client refuses larger limits.
+
+Each accepted open interest request completes once with its original request ID. A historical request
+succeeds with an empty batch if no rows match. Fetch errors, conversion errors, and shutdown
+cancellation complete the request with a failure. If any historical points convert successfully,
+a conversion failure includes them in a partial batch.
+
 ## Funding rates
 
 The adapter emits `FundingRateUpdate` as a first-class data type through
@@ -1206,16 +1253,25 @@ time alongside mark and index prices. All three subscriptions
 (`subscribe_mark_prices`, `subscribe_index_prices`, `subscribe_funding_rates`)
 share a single `@markPrice@1s` stream with ref-counted subscription management.
 
-Historical funding rates are available through `request_funding_rates`, which
-queries the
-[Get Funding Rate History](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
-REST endpoint (`GET /fapi/v1/fundingRate` for USD-M, `GET /dapi/v1/fundingRate`
-for COIN-M). Each history row maps to a `FundingRateUpdate` with `ts_event` set
-to the funding time. The `next_funding_ns` field is `None` for historical rows
+The adapter also exposes the Mark Price Stream payload through
+[`BinanceFuturesMarkPriceUpdate`](#binancefuturesmarkpriceupdate) custom data subscriptions.
+
+Use `request_funding_rates` for historical funding rates. The endpoint is `GET /fapi/v1/fundingRate`
+for USD-M and `GET /dapi/v1/fundingRate` for COIN-M. Both accept inclusive millisecond bounds.
+See [USD-M funding rate history](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
+and [COIN-M funding rate history](https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Rate-History-of-Perpetual-Futures).
+
+Each history row maps to a `FundingRateUpdate` with `ts_event` and `ts_init` set to the funding time.
+The response uses the adapter clock for its own `ts_init`. The row's `next_funding_ns` is `None`
 because the endpoint does not provide it.
 
-The adapter also exposes the venue payload through `BinanceFuturesMarkPriceUpdate` custom data
-subscriptions (see [Binance specific data](#binance-specific-data)).
+The adapter rejects a `limit` above 1,000 before sending the request. Each accepted request
+completes once with its original request ID.
+
+- A successful query returns matching rows or an empty collection.
+- A fetch error or shutdown cancellation completes the request as failed.
+- If a row fails to decode or convert, the request fails and includes any successfully converted rows
+  as a partial response.
 
 For Binance, `FundingRateUpdate.interval` is `None`. The Mark Price Stream and funding rate history endpoint
 do not include a funding interval field. Binance exposes `fundingIntervalHours` through the
@@ -1348,18 +1404,18 @@ USD-M and COIN-M share the Futures weight and order budgets.
 
 Binance charges these weights per request:
 
-| Endpoint                  | Weight         | Notes                                 |
-| ------------------------- | -------------- | ------------------------------------- |
-| `/api/v3/order`           | 1              | Spot order placement.                 |
-| `/api/v3/allOrders`       | 20             | Spot historical orders (expensive).   |
-| `/api/v3/klines`          | 2              | Fixed cost for supported limits.      |
-| `/api/v3/depth`           | 5, 25, 50, 250 | Scales with `limit`; 250 at 5000.     |
-| `/fapi/v1/order`          | 0              | Futures order placement.              |
-| `/fapi/v1/algoOrder`      | 0              | Uses order-count limits.              |
-| `/fapi/v1/allOrders`      | 5              | Futures historical orders.            |
-| `/fapi/v1/commissionRate` | 20             | Futures commission rate query.        |
-| `/fapi/v1/klines`         | 1, 2, 5, 10    | Scales with `limit`; default costs 5. |
-| `/fapi/v1/depth`          | 2, 5, 10, 20   | Scales with `limit`; 20 at 1000.      |
+| Endpoint                  | Weight              | Notes                                                      |
+| ------------------------- | ------------------- | ---------------------------------------------------------- |
+| `/api/v3/order`           | 1                   | Spot order placement.                                      |
+| `/api/v3/allOrders`       | 20                  | Spot historical orders (expensive).                        |
+| `/api/v3/klines`          | 2                   | Fixed cost for supported limits.                           |
+| `/api/v3/depth`           | 5, 25, 50, 250, 500 | Scales with `limit`. Binance US uses the first four tiers. |
+| `/fapi/v1/order`          | 0                   | Futures order placement.                                   |
+| `/fapi/v1/algoOrder`      | 0                   | Uses order-count limits.                                   |
+| `/fapi/v1/allOrders`      | 5                   | Futures historical orders.                                 |
+| `/fapi/v1/commissionRate` | 20                  | Futures commission rate query.                             |
+| `/fapi/v1/klines`         | 1, 2, 5, 10         | Scales with `limit`; default costs 5.                      |
+| `/fapi/v1/depth`          | 2, 5, 10, 20        | Scales with `limit`; 20 at 1000.                           |
 
 USD-M Futures `POST /fapi/v1/order`, `POST /fapi/v1/algoOrder`, and `PUT /fapi/v1/order`
 consume 1 from both `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`, without IP request weight.
@@ -1369,14 +1425,29 @@ quota and shared REST cooldowns.
 
 ### WebSocket API limits
 
-The WebSocket API (used for order entry and user data streams) shares the same weight quota as the
-REST API:
+Binance charges connection weight to the per-IP `REQUEST_WEIGHT` budget for its request/response
+WebSocket APIs, which handle order entry and user data operations. Market data streams have separate
+limits.
 
-| Limit Type       | Value  | Notes                                 |
-| ---------------- | ------ | ------------------------------------- |
-| Request weight   | Shared | Counts against REST API weight quota. |
-| Handshake        | 5      | Weight cost per connection attempt.   |
-| Ping/pong frames | 5/sec  | Maximum ping/pong rate.               |
+| Product          | Connection weight       | IP request-weight budget                                  |
+| ---------------- | ----------------------- | --------------------------------------------------------- |
+| [Global Spot]    | 2 per connection        | Shared across WebSocket API connections from the same IP. |
+| [USD-M Futures]  | 5 per handshake attempt | Shared across `ws-fapi` and `ws-fapi-mm`.                 |
+| [COIN-M Futures] | 5 per handshake attempt | Shared with the REST API.                                 |
+
+USD-M Futures has a separate REST request-weight budget. Binance also counts single and batch
+order placement, modification, and cancellation over REST against the WebSocket API weight
+budget, including requests with zero REST weight. REST and the WebSocket API share the per-UID
+`ORDERS` limit.
+
+Binance limits ping and pong frames to five per second on the USD-M and COIN-M Futures WebSocket
+APIs. The [Spot WebSocket API keepalive rules] require a pong with the server ping's payload within
+one minute.
+
+[Global Spot]: https://developers.binance.com/en/docs/products/spot/web-socket-api#ip-limits
+[Spot WebSocket API keepalive rules]: https://developers.binance.com/en/docs/products/spot/web-socket-api#general-api-information
+[USD-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits
+[COIN-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/websocket-api-general-info#websocket-api-rate-limits
 
 ### Adapter pacing
 
@@ -1407,15 +1478,38 @@ also use the request bucket alone. Portfolio Margin raw REST callers select whet
 quota. An OCO placement uses two units when order counting applies.
 Futures data and execution clients share the request bucket for matching configurations.
 
-The `/fapi/v1/fundingRate` and `/fapi/v1/fundingInfo` endpoints share a USD-M bucket of 500 requests
-per 5 minutes. `/futures/data/openInterestHist` has its own USD-M bucket of 1,000 requests per 5 minutes.
-These endpoints consume no global IP request weight.
-
-The local counters use the host clock to identify the UTC minute. Keep the host clock synchronized
+The minute quotas use the host clock to identify the UTC minute. Keep the host clock synchronized
 and monitor the venue's `X-MBX-USED-WEIGHT-*` and `X-MBX-ORDER-COUNT-*` headers.
 
 Large history requests may still need manual pacing. Order book snapshot requests also wait on a
 separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
+
+### USD-M funding and open-interest quotas
+
+Binance sets two quotas per IP for
+[funding history](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#get-funding-rate-history)
+(`/fapi/v1/fundingRate`).
+
+- **500 requests per 5 minutes** shared with `/fapi/v1/fundingInfo` when you omit `limit`
+  (default 100) or set it to at most 200.
+- **100 requests per 5 minutes** in a separate quota when you set `limit` above 200 (maximum 1,000).
+
+The adapter counts each attempt it admits for a USD-M funding endpoint, including retries,
+toward the applicable quota in a rolling 5-minute window. Replacing all matching clients in the
+same process does not reset the window. A request can time out while waiting for capacity.
+
+Binance limits USD-M
+[open-interest history](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#open-interest-statistics)
+(`/futures/data/openInterestHist`) to 1,000 requests per 5 minutes per IP. The adapter's separate
+pacing bucket allows a burst of 1,000 requests and refills one request every 300 ms.
+
+Standard USD-M GETs to these three endpoints cost **zero local IP request weight**. For raw
+USD-M GETs, use the paths as shown and pass query parameters separately.
+
+- An inline query or a dot segment, as in `/fapi/v1/fundingRate?limit=201` or `/fapi/v1/./fundingInfo`,
+  costs one unit of local IP request weight. The funding quota still applies.
+- An inline query or a dot segment on `/futures/data/openInterestHist` costs one unit and bypasses
+  the separate open-interest pacing bucket.
 
 ### Shared REST backoff
 
@@ -1424,9 +1518,12 @@ failed quota. Reads, including book recovery snapshots, wait before signing and 
 fail locally as `RateLimitBlocked` before transmission when an applicable cooldown or local quota blocks them.
 Later responses cannot shorten the cooldown. Requests already in flight can still complete.
 
-- IP cooldowns and minute weight counts apply across clients in the same process with the same
-  environment, endpoint scope, and configured proxy. Spot, Futures, and Portfolio Margin have
-  separate scopes. USD-M and COIN-M share one Futures scope.
+- IP cooldowns, minute weight counts, and USD-M funding quotas apply across clients in the same
+  process with the same environment, endpoint scope, and configured proxy. Spot, Futures, and
+  Portfolio Margin have separate scopes. USD-M and COIN-M share one Futures scope.
+- Both products use the same Testnet host. A GET to an explicit USD-M funding path (`/fapi/v1/`)
+  through a raw COIN-M client counts toward the USD-M funding quota and costs one unit of shared
+  Futures IP request weight. COIN-M funding paths (`/dapi/v1/`) use neither USD-M funding quota.
 - Order-count cooldowns and minute order counts apply to placements and modifications that use
   order quota with the same API key, product family, environment, and endpoint scope, including
   through different proxies. A 429 with error `-1015` and a usable `Retry-After` header triggers an
@@ -1683,6 +1780,16 @@ Configs select one supported product with the `product_type` field and
 - `SPOT`
 - `USD_M` (USDT, USDC, or BNFCR collateral)
 - `COIN_M` (cryptocurrency collateral)
+
+Rust client constructors validate the configuration, then check the product before resolving
+credentials or setting up transport.
+
+- For Spot data and execution, set `config.product_type` to `BinanceProductType::Spot`.
+- For Futures data and execution, set `config.product_type` to `BinanceProductType::UsdM` or
+  `BinanceProductType::CoinM`. Only USD-M supports [`use_usdm_raw_trades`](#bars-and-historical-market-data).
+
+When calling `BinanceFuturesDataClient::new` directly, pass `config.product_type` as the
+`product_type` argument. The data client factory does this automatically.
 
 :::note
 Margin trading is not implemented. Other enum variants are rejected by the live clients and the

@@ -76,8 +76,8 @@ use crate::{
             bar_type_to_interval, derive_trigger_limit_price, determine_order_list_grouping,
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
-            parse_outcome_symbol, time_in_force_to_hyperliquid_tif,
-            validate_market_order_time_in_force,
+            parse_outcome_symbol, time_in_force_to_hyperliquid_tif, validate_derived_price,
+            validate_order_instructions, validate_order_type_instructions,
         },
     },
     config::HyperliquidBookFeed,
@@ -952,11 +952,11 @@ impl HyperliquidWebSocketClient {
     /// order), or `None` when the venue deferred the order without an oid (for
     /// example a `waitingForFill` trigger child): the order stays `SUBMITTED`
     /// until the user-events stream delivers the first `OrderAccepted`.
-    /// A `Market`, `StopMarket`, or `MarketIfTouched` order with `Fok` fails before posting.
     ///
     /// # Errors
     ///
-    /// Returns an error if the order is invalid, the request fails, or the venue rejects the order.
+    /// Returns an error if the order fails validation before posting, including an unsupported time in
+    /// force or post-only instruction. Request failures and venue rejections also return errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order submit surface"
@@ -999,12 +999,17 @@ impl HyperliquidWebSocketClient {
             ) =>
             {
                 match trigger_price {
-                    Some(tp) => derive_trigger_limit_price(
-                        tp.as_decimal(),
-                        is_buy,
-                        price_precision.unwrap_or(2),
-                        signer.market_order_slippage_bps(),
-                    ),
+                    Some(tp) => {
+                        let price = derive_trigger_limit_price(
+                            tp.as_decimal(),
+                            is_buy,
+                            price_precision.unwrap_or(2),
+                            signer.market_order_slippage_bps(),
+                        );
+                        validate_derived_price(order_type, price)
+                            .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
+                        price
+                    }
                     None => Decimal::ZERO,
                 }
             }
@@ -1092,13 +1097,13 @@ impl HyperliquidWebSocketClient {
     /// order. Deferred trigger children of a `normalTpsl` bracket are absent
     /// from the result; they stay `SUBMITTED` until the user-events stream
     /// delivers an `OrderAccepted` with the real oid.
-    /// A `Market`, `StopMarket`, or `MarketIfTouched` order with `Fok` prevents posting the batch.
     ///
     /// # Errors
     ///
-    /// Returns an error if any quantity is quote-denominated: this raw path has no cached market
-    /// data for a quote-to-base conversion, so such orders must be submitted through the execution
-    /// client instead.
+    /// Returns an error if any order cannot be validated or converted before posting, including
+    /// orders with a display quantity, a post-only trigger limit, or a quote-denominated quantity.
+    /// Only the execution client has the market data for quote-to-base conversion.
+    /// Request failures and venue rejections also return errors.
     pub async fn submit_orders(
         &self,
         signer: &HyperliquidHttpClient,
@@ -1116,7 +1121,7 @@ impl HyperliquidWebSocketClient {
                 )));
             }
 
-            validate_market_order_time_in_force(order.order_type(), order.time_in_force())
+            validate_order_instructions(order)
                 .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
@@ -1135,6 +1140,13 @@ impl HyperliquidWebSocketClient {
                 None,
             )
             .map_err(|e| HyperliquidError::bad_request(format!("Failed to convert order: {e}")))?;
+
+            // A market order has a zero placeholder on this path
+            if order.order_type() != OrderType::Market {
+                validate_derived_price(order.order_type(), request.price)
+                    .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
+            }
+
             client_order_ids.push(order.client_order_id());
             hyperliquid_orders.push(request);
         }
@@ -1450,7 +1462,9 @@ impl HyperliquidWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` replacement uses `Fok`.
+    /// Returns an error if the modify target or replacement order fails validation before posting,
+    /// including an unsupported time in force or post-only instruction. Request failures and venue
+    /// rejections also return errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order modify surface"
@@ -1872,19 +1886,8 @@ impl HyperliquidWebSocketClient {
         n_sig_figs: Option<u32>,
         mantissa: Option<u32>,
     ) -> anyhow::Result<()> {
-        let instrument = self
-            .get_instrument(&instrument_id)
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
-        let coin = instrument.raw_symbol().inner();
-
-        let cmd_tx = self.cmd_tx.read().await;
-
-        // Update the handler's coin→instrument mapping for this subscription
-        cmd_tx
-            .send(HandlerCommand::UpdateInstrument(instrument.clone()))
-            .map_err(|e| anyhow::anyhow!("Failed to send UpdateInstrument command: {e}"))?;
-
-        self.send_book_stream_subscribe(&cmd_tx, coin, BookStreamUse::Deltas, n_sig_figs, mantissa)
+        self.subscribe_book_stream(instrument_id, BookStreamUse::Deltas, n_sig_figs, mantissa)
+            .await
     }
 
     /// Subscribes the coin's book stream for order book deltas, opening `gate` once the
@@ -2069,25 +2072,8 @@ impl HyperliquidWebSocketClient {
         n_sig_figs: Option<u32>,
         mantissa: Option<u32>,
     ) -> anyhow::Result<()> {
-        let instrument = self
-            .get_instrument(&instrument_id)
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
-        let coin = instrument.raw_symbol().inner();
-
-        let cmd_tx = self.cmd_tx.read().await;
-
-        cmd_tx
-            .send(HandlerCommand::UpdateInstrument(instrument.clone()))
-            .map_err(|e| anyhow::anyhow!("Failed to send UpdateInstrument command: {e}"))?;
-
-        cmd_tx
-            .send(HandlerCommand::SetDepthSub {
-                coin,
-                subscribed: true,
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to send SetDepthSub command: {e}"))?;
-
-        self.send_book_stream_subscribe(&cmd_tx, coin, BookStreamUse::Depth, n_sig_figs, mantissa)
+        self.subscribe_book_stream(instrument_id, BookStreamUse::Depth, n_sig_figs, mantissa)
+            .await
     }
 
     /// Unsubscribe from order book depth-10 snapshots.
@@ -2095,21 +2081,8 @@ impl HyperliquidWebSocketClient {
     /// Clears the depth emission flag and tears down the underlying
     /// book stream unless active deltas subscribers still need it.
     pub async fn unsubscribe_book_depth(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        let instrument = self
-            .get_instrument(&instrument_id)
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
-        let coin = instrument.raw_symbol().inner();
-
-        let cmd_tx = self.cmd_tx.read().await;
-
-        cmd_tx
-            .send(HandlerCommand::SetDepthSub {
-                coin,
-                subscribed: false,
-            })
-            .map_err(|e| anyhow::anyhow!("Failed to send SetDepthSub command: {e}"))?;
-
-        self.send_book_stream_unsubscribe(&cmd_tx, coin, BookStreamUse::Depth)
+        self.unsubscribe_book_stream(instrument_id, BookStreamUse::Depth)
+            .await
     }
 
     /// Subscribe to best bid/offer (BBO) quotes for an instrument.
@@ -2415,14 +2388,8 @@ impl HyperliquidWebSocketClient {
     /// Tears down the venue book stream unless active depth subscribers
     /// still need it.
     pub async fn unsubscribe_book(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
-        let instrument = self
-            .get_instrument(&instrument_id)
-            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
-        let coin = instrument.raw_symbol().inner();
-
-        let cmd_tx = self.cmd_tx.read().await;
-
-        self.send_book_stream_unsubscribe(&cmd_tx, coin, BookStreamUse::Deltas)
+        self.unsubscribe_book_stream(instrument_id, BookStreamUse::Deltas)
+            .await
     }
 
     /// Resubscribes the venue book stream for an instrument in place.
@@ -2439,7 +2406,7 @@ impl HyperliquidWebSocketClient {
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
         let coin = instrument.raw_symbol().inner();
 
-        // Serialize the registry check with read-locked subscribe/unsubscribe senders
+        // Serialize the registry check with local book commands
         let cmd_tx = self.cmd_tx.write().await;
 
         let Some(options) = self.book_streams.options(&coin) else {
@@ -2470,7 +2437,7 @@ impl HyperliquidWebSocketClient {
 
         let coin = instrument.raw_symbol().inner();
 
-        // Serialize the registry check with read-locked subscribe/unsubscribe senders
+        // Serialize the registry check with local book commands
         let cmd_tx = self.cmd_tx.write().await;
 
         if cancel.is_cancelled() {
@@ -2520,8 +2487,12 @@ impl HyperliquidWebSocketClient {
                 .send(write(subscription))
                 .map_err(|e| HyperliquidWsError::ChannelSend(e.to_string()))?;
         } else {
-            self.send_reserved_command(cmd_tx, subscription, write)
-                .map_err(|e| HyperliquidWsError::ChannelSend(e.to_string()))?;
+            self.send_reserved_command(subscription, |subscription| {
+                cmd_tx
+                    .send(write(subscription))
+                    .map_err(|_| tokio::sync::mpsc::error::SendError(()))
+            })
+            .map_err(|e| HyperliquidWsError::ChannelSend(e.to_string()))?;
         }
 
         Ok(PendingBookWrite {
@@ -2550,26 +2521,58 @@ impl HyperliquidWebSocketClient {
         }
     }
 
-    fn send_book_stream_subscribe(
+    async fn subscribe_book_stream(
         &self,
-        cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-        coin: Ustr,
+        instrument_id: InstrumentId,
         stream_use: BookStreamUse,
         n_sig_figs: Option<u32>,
         mantissa: Option<u32>,
     ) -> anyhow::Result<()> {
+        let instrument = self
+            .get_instrument(&instrument_id)
+            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+        let coin = instrument.raw_symbol().inner();
+
+        // Keep registry changes and their queued commands in the same order
+        let cmd_tx = self.cmd_tx.write().await;
+        cmd_tx
+            .send(HandlerCommand::UpdateInstrument(instrument))
+            .map_err(|e| anyhow::anyhow!("Failed to send UpdateInstrument command: {e}"))?;
+
         let registration = self.register_book_stream(coin, stream_use, n_sig_figs, mantissa);
 
-        if registration.subscribe {
-            let subscription = self.book_subscription(coin, registration.options);
-
-            if let Err(e) = self.send_subscription(cmd_tx, subscription) {
-                self.book_streams.release(&coin, stream_use);
-                return Err(e);
+        let enable_depth = || {
+            if stream_use == BookStreamUse::Depth {
+                cmd_tx
+                    .send(HandlerCommand::SetDepthSub {
+                        coin,
+                        subscribed: true,
+                    })
+                    .map_err(|_| tokio::sync::mpsc::error::SendError(()))?;
             }
+
+            Ok(())
+        };
+
+        let result = if registration.subscribe {
+            let subscription = self.book_subscription(coin, registration.options);
+            self.send_reserved_command(subscription, |subscription| {
+                enable_depth()?;
+                cmd_tx
+                    .send(HandlerCommand::Subscribe {
+                        subscriptions: vec![subscription],
+                    })
+                    .map_err(|_| tokio::sync::mpsc::error::SendError(()))
+            })
+        } else {
+            enable_depth().map_err(|e| anyhow::anyhow!("Failed to send SetDepthSub command: {e}"))
+        };
+
+        if result.is_err() && registration.new_use {
+            self.book_streams.release(&coin, stream_use);
         }
 
-        Ok(())
+        result
     }
 
     fn register_book_stream(
@@ -2599,17 +2602,30 @@ impl HyperliquidWebSocketClient {
         registration
     }
 
-    fn send_book_stream_unsubscribe(
+    async fn unsubscribe_book_stream(
         &self,
-        cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-        coin: Ustr,
+        instrument_id: InstrumentId,
         stream_use: BookStreamUse,
     ) -> anyhow::Result<()> {
+        let instrument = self
+            .get_instrument(&instrument_id)
+            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+        let coin = instrument.raw_symbol().inner();
+        let cmd_tx = self.cmd_tx.write().await;
+        if stream_use == BookStreamUse::Depth {
+            cmd_tx
+                .send(HandlerCommand::SetDepthSub {
+                    coin,
+                    subscribed: false,
+                })
+                .map_err(|e| anyhow::anyhow!("Failed to send SetDepthSub command: {e}"))?;
+        }
+
         match self.book_streams.release(&coin, stream_use) {
             BookStreamRelease::Unsubscribe(options) => {
                 let subscription = self.book_subscription(coin, options);
 
-                self.send_unsubscription(cmd_tx, subscription)?;
+                self.send_unsubscription(&cmd_tx, subscription)?;
             }
             BookStreamRelease::Retained => {
                 let remaining_use = match stream_use {
@@ -2925,18 +2941,19 @@ impl HyperliquidWebSocketClient {
         cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
         subscription: SubscriptionRequest,
     ) -> anyhow::Result<()> {
-        self.send_reserved_command(cmd_tx, subscription, |subscription| {
-            HandlerCommand::Subscribe {
-                subscriptions: vec![subscription],
-            }
+        self.send_reserved_command(subscription, |subscription| {
+            cmd_tx
+                .send(HandlerCommand::Subscribe {
+                    subscriptions: vec![subscription],
+                })
+                .map_err(|_| tokio::sync::mpsc::error::SendError(()))
         })
     }
 
     fn send_reserved_command(
         &self,
-        cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
         subscription: SubscriptionRequest,
-        command: impl FnOnce(SubscriptionRequest) -> HandlerCommand,
+        send: impl FnOnce(SubscriptionRequest) -> Result<(), tokio::sync::mpsc::error::SendError<()>>,
     ) -> anyhow::Result<()> {
         let key = crate::websocket::handler::subscription_to_key(&subscription);
 
@@ -2948,7 +2965,7 @@ impl HyperliquidWebSocketClient {
             .inspect_err(|_| self.rate_limits.dequeue_subscription(self.client_id, &key))
             .map_err(anyhow::Error::msg)?;
 
-        if let Err(e) = cmd_tx.send(command(subscription)) {
+        if let Err(e) = send(subscription) {
             self.rate_limits.dequeue_subscription(self.client_id, &key);
             if reserved {
                 self.rate_limits.release_subscription(self.client_id, &key);
@@ -3094,7 +3111,7 @@ fn hyperliquid_order_kind(
     normalize_prices_enabled: bool,
     price_precision: Option<u8>,
 ) -> HyperliquidResult<HyperliquidExchangeOrderKind> {
-    validate_market_order_time_in_force(order_type, time_in_force)
+    validate_order_type_instructions(order_type, time_in_force, post_only)
         .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
 
     match order_type {
@@ -3379,7 +3396,8 @@ pub(crate) mod tests {
     use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
-    use tokio_tungstenite::tungstenite::Message;
+    use serde_json::{Value, json};
+    use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
     use ustr::Ustr;
 
     use super::*;
@@ -3390,9 +3408,12 @@ pub(crate) mod tests {
                 HYPERLIQUID_WS_SUBSCRIPTIONS_MAX,
             },
             enums::HyperliquidBarInterval,
+            parse::millis_to_nanos,
         },
         websocket::handler::subscription_to_key,
     };
+
+    const BOOK_TEST_INSTRUMENT: &str = "BTC-USD-PERP.HYPERLIQUID";
 
     pub(crate) async fn end_transport(client: &HyperliquidWebSocketClient, timeout: Duration) {
         client
@@ -4991,6 +5012,331 @@ pub(crate) mod tests {
         };
         assert!(error.contains("at most 1000"));
         assert_eq!(client.book_streams.options(&coin), None);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn concurrent_book_commands_preserve_the_surviving_use(
+        #[values(HyperliquidBookFeed::L2Book, HyperliquidBookFeed::L2)] feed: HyperliquidBookFeed,
+        #[values(false, true)] initial_depth: bool,
+        #[values(false, true)] unsubscribe_first: bool,
+    ) {
+        let (mut client, listener, mut socket) = connect_book_test_client(feed).await;
+        let instrument_id = InstrumentId::from(BOOK_TEST_INSTRUMENT);
+
+        let subscribe = async |client: &HyperliquidWebSocketClient, depth, n_sig_figs, mantissa| {
+            if depth {
+                client
+                    .subscribe_book_depth_with_options(instrument_id, n_sig_figs, mantissa)
+                    .await
+            } else {
+                client
+                    .subscribe_book_with_options(instrument_id, n_sig_figs, mantissa)
+                    .await
+            }
+        };
+
+        subscribe(&client, initial_depth, Some(4), None)
+            .await
+            .unwrap();
+        let initial = book_test_subscription(feed, 4, None);
+        let request = next_book_test_request(&mut socket).await;
+        assert_eq!(
+            request,
+            json!({"method": "subscribe", "subscription": initial})
+        );
+        acknowledge_book_test_request(&mut socket, request).await;
+        assert_book_test_publication(&mut client, &mut socket, feed, initial_depth, true).await;
+
+        let surviving_depth = !initial_depth;
+        let releasing_client = client.clone();
+        let subscribing_client = client.clone();
+        let commands = client.cmd_tx.read().await;
+
+        let mut unsubscribe = Box::pin(async {
+            if initial_depth {
+                releasing_client.unsubscribe_book_depth(instrument_id).await
+            } else {
+                releasing_client.unsubscribe_book(instrument_id).await
+            }
+        });
+
+        let mut subscribe = Box::pin(subscribe(
+            &subscribing_client,
+            surviving_depth,
+            Some(5),
+            Some(2),
+        ));
+
+        // Queue both operations before either can change the registry
+        if unsubscribe_first {
+            assert!(futures_util::poll!(unsubscribe.as_mut()).is_pending());
+            assert!(futures_util::poll!(subscribe.as_mut()).is_pending());
+        } else {
+            assert!(futures_util::poll!(subscribe.as_mut()).is_pending());
+            assert!(futures_util::poll!(unsubscribe.as_mut()).is_pending());
+        }
+
+        drop(commands);
+        tokio::try_join!(unsubscribe, subscribe).unwrap();
+
+        let surviving = if unsubscribe_first {
+            let replacement = book_test_subscription(feed, 5, Some(2));
+            let unsubscribe = next_book_test_request(&mut socket).await;
+            let subscribe = next_book_test_request(&mut socket).await;
+            assert_eq!(
+                unsubscribe,
+                json!({"method": "unsubscribe", "subscription": initial})
+            );
+            assert_eq!(
+                subscribe,
+                json!({"method": "subscribe", "subscription": replacement})
+            );
+            acknowledge_book_test_request(&mut socket, unsubscribe).await;
+            acknowledge_book_test_request(&mut socket, subscribe).await;
+            replacement
+        } else {
+            // A following quote command reaches the wire without reopening the shared book
+            client.subscribe_quotes(instrument_id).await.unwrap();
+            client.unsubscribe_quotes(instrument_id).await.unwrap();
+
+            for method in ["subscribe", "unsubscribe"] {
+                let request = next_book_test_request(&mut socket).await;
+                let expected =
+                    json!({"method": method, "subscription": {"type": "bbo", "coin": "BTC"}});
+                assert_eq!(request, expected);
+                acknowledge_book_test_request(&mut socket, request).await;
+            }
+
+            initial
+        };
+
+        assert_book_test_publication(
+            &mut client,
+            &mut socket,
+            feed,
+            surviving_depth,
+            unsubscribe_first,
+        )
+        .await;
+
+        assert!(client.request_reconnect());
+        let mut socket = accept_book_test_socket(&listener).await;
+        assert!(matches!(
+            next_book_test_event(&mut client).await,
+            NautilusWsMessage::Reconnected
+        ));
+        let replay = next_book_test_request(&mut socket).await;
+        assert_eq!(
+            replay,
+            json!({"method": "subscribe", "subscription": surviving})
+        );
+        acknowledge_book_test_request(&mut socket, replay).await;
+        assert_book_test_publication(&mut client, &mut socket, feed, surviving_depth, true).await;
+        client.disconnect().await.unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn rejected_book_depth_does_not_leak_to_deltas(
+        #[values(HyperliquidBookFeed::L2Book, HyperliquidBookFeed::L2)] feed: HyperliquidBookFeed,
+    ) {
+        let (mut client, _, mut socket) = connect_book_test_client(feed).await;
+        let instrument_id = InstrumentId::from(BOOK_TEST_INSTRUMENT);
+
+        for index in 0..HYPERLIQUID_WS_SUBSCRIPTIONS_MAX {
+            let key = format!("trades:fill-capacity-{index}");
+            assert_eq!(
+                client
+                    .rate_limits
+                    .reserve_subscription_key(client.client_id, key, None),
+                Ok(true)
+            );
+        }
+
+        let error = client
+            .subscribe_book_depth_with_options(instrument_id, Some(4), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Hyperliquid allows at most {HYPERLIQUID_WS_SUBSCRIPTIONS_MAX} WebSocket subscriptions per route"
+            )
+        );
+        assert_eq!(client.book_streams.options(&Ustr::from("BTC")), None);
+
+        client
+            .rate_limits
+            .release_subscription(client.client_id, "trades:fill-capacity-0");
+        client
+            .subscribe_book_with_options(instrument_id, Some(5), Some(2))
+            .await
+            .unwrap();
+        let request = next_book_test_request(&mut socket).await;
+        assert_eq!(
+            request,
+            json!({"method": "subscribe", "subscription": book_test_subscription(feed, 5, Some(2))})
+        );
+        acknowledge_book_test_request(&mut socket, request).await;
+        assert_book_test_publication(&mut client, &mut socket, feed, false, true).await;
+        assert_book_test_publication(&mut client, &mut socket, feed, false, false).await;
+        client.disconnect().await.unwrap();
+    }
+
+    async fn connect_book_test_client(
+        feed: HyperliquidBookFeed,
+    ) -> (
+        HyperliquidWebSocketClient,
+        tokio::net::TcpListener,
+        WebSocketStream<tokio::net::TcpStream>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = HyperliquidWebSocketClient::new_with_book_feed(
+            Some(format!("ws://{}", listener.local_addr().unwrap())),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+            feed,
+        );
+        let mut instrument = crypto_perpetual_ethusdt();
+        let instrument_id = InstrumentId::from(BOOK_TEST_INSTRUMENT);
+        (instrument.id, instrument.raw_symbol) = (instrument_id, Symbol::from("BTC"));
+        client.cache_instrument(InstrumentAny::CryptoPerpetual(instrument));
+        let (result, socket) = tokio::join!(client.connect(), accept_book_test_socket(&listener));
+        result.unwrap();
+        (client, listener, socket)
+    }
+
+    async fn accept_book_test_socket(
+        listener: &tokio::net::TcpListener,
+    ) -> WebSocketStream<tokio::net::TcpStream> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(stream).await.unwrap()
+        })
+        .await
+        .expect("book test socket must connect")
+    }
+
+    fn book_test_subscription(
+        feed: HyperliquidBookFeed,
+        figures: u32,
+        mantissa: Option<u32>,
+    ) -> Value {
+        let (mut subscription, mantissa_key) = match feed {
+            HyperliquidBookFeed::L2Book => (
+                json!({"type": "l2Book", "coin": "BTC", "nSigFigs": figures}),
+                "mantissa",
+            ),
+            HyperliquidBookFeed::L2 => (json!({"type": "l2", "c": "BTC", "s": figures}), "m"),
+        };
+
+        if let Some(mantissa) = mantissa {
+            subscription[mantissa_key] = json!(mantissa);
+        }
+
+        subscription
+    }
+
+    async fn next_book_test_request(socket: &mut WebSocketStream<tokio::net::TcpStream>) -> Value {
+        let request = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("book test request must reach the socket")
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        serde_json::from_str(request.as_str()).unwrap()
+    }
+
+    async fn acknowledge_book_test_request(
+        socket: &mut WebSocketStream<tokio::net::TcpStream>,
+        request: Value,
+    ) {
+        let ack = json!({"channel": "subscriptionResponse", "data": request});
+        socket
+            .send(Message::Text(ack.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn next_book_test_event(client: &mut HyperliquidWebSocketClient) -> NautilusWsMessage {
+        tokio::time::timeout(Duration::from_secs(5), client.next_event())
+            .await
+            .expect("book test event must reach the client")
+            .unwrap()
+    }
+
+    async fn assert_book_test_publication(
+        client: &mut HyperliquidWebSocketClient,
+        socket: &mut WebSocketStream<tokio::net::TcpStream>,
+        feed: HyperliquidBookFeed,
+        expected_depth: bool,
+        initial: bool,
+    ) {
+        let instrument_id = InstrumentId::from(BOOK_TEST_INSTRUMENT);
+        let capture: Value =
+            serde_json::from_str(include_str!("../../test_data/ws_l2_capture.json")).unwrap();
+        let snapshot = &capture["snapshot"];
+
+        let (frame, time) = match (feed, initial) {
+            (HyperliquidBookFeed::L2Book, true) => {
+                let first: Value =
+                    serde_json::from_str(include_str!("../../test_data/ws_book_data.json"))
+                        .unwrap();
+
+                (
+                    json!({"channel": "l2Book", "data": first}),
+                    1_703_875_200_000,
+                )
+            }
+            (HyperliquidBookFeed::L2Book, false) => (
+                json!({"channel": "l2Book", "data": snapshot["data"]["s"]}),
+                1_793_945_698_191,
+            ),
+            (HyperliquidBookFeed::L2, true) => (snapshot.clone(), 1_793_945_698_191),
+            (HyperliquidBookFeed::L2, false) => (capture["update"].clone(), 1_793_945_698_742),
+        };
+
+        let ts_event = millis_to_nanos(time).unwrap();
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+        let expected = (instrument_id, ts_event);
+
+        match (feed, next_book_test_event(client).await) {
+            (
+                HyperliquidBookFeed::L2,
+                NautilusWsMessage::CompactBook {
+                    deltas,
+                    depth,
+                    is_snapshot,
+                    ..
+                },
+            ) => {
+                assert_eq!((deltas.instrument_id, deltas.ts_event), expected);
+                assert_eq!(is_snapshot, initial);
+                assert_eq!(
+                    depth.map(|depth| (depth.instrument_id, depth.ts_event)),
+                    expected_depth.then_some(expected)
+                );
+            }
+            (HyperliquidBookFeed::L2Book, NautilusWsMessage::Deltas(deltas)) => {
+                assert_eq!((deltas.instrument_id, deltas.ts_event), expected);
+
+                if expected_depth {
+                    let NautilusWsMessage::Depth(depth) = next_book_test_event(client).await else {
+                        panic!("Expected native depth immediately after deltas");
+                    };
+
+                    assert_eq!((depth.instrument_id, depth.ts_event), expected);
+                }
+            }
+            (_, event) => panic!("Unexpected book event: {event:?}"),
+        }
     }
 
     #[rstest]

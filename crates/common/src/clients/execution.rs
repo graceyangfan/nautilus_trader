@@ -990,6 +990,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ),
                 ModifyOrder::new(
                     TraderId::from("TRADER-001"),
@@ -1005,10 +1006,12 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ),
             ],
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );

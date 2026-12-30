@@ -63,8 +63,8 @@ use nautilus_common::{
             RequestInstrument, RequestInstruments, RequestTrades, SubscribeBars,
             SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, SubscriptionError,
-            UnsubscribeBars, UnsubscribeFundingRates, UnsubscribeIndexPrices,
-            UnsubscribeInstrument, UnsubscribeQuotes, UnsubscribeTrades,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
@@ -77,8 +77,11 @@ use nautilus_live::{
     node::{LiveNode, LiveNodeHandle},
 };
 use nautilus_model::{
-    data::{Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, QuoteTick, TradeTick},
-    enums::{AggressorSide, BookType},
+    data::{
+        Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, OrderBookDelta, OrderBookDeltas,
+        QuoteTick, TradeTick,
+    },
+    enums::{AggressorSide, BookAction, BookType, OrderSide},
     identifiers::{ClientId, InstrumentId, TraderId},
     instruments::Instrument,
     types::{Currency, Price, Quantity},
@@ -804,6 +807,7 @@ const TRADE_CHANNEL: CoinbaseWsChannel = CoinbaseWsChannel::MarketTrades;
 
 async fn tick_client(
     bootstrap_alias: bool,
+    configure: impl FnOnce(SocketAddr) -> CoinbaseDataClientConfig,
 ) -> (
     CoinbaseDataClient,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
@@ -846,9 +850,8 @@ async fn tick_client(
     replace_data_event_sender(tx);
 
     let registry = SocketReconnectRegistry::default();
-    let config = create_data_client_config(addr);
     let client = registry
-        .scope(|| CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config))
+        .scope(|| CoinbaseDataClient::new(*COINBASE_CLIENT_ID, configure(addr)))
         .unwrap();
     (client, rx, ws_rx, registry)
 }
@@ -950,6 +953,15 @@ async fn reconnect_tick_socket(
     registry: &SocketReconnectRegistry,
     sockets: &mut tokio::sync::mpsc::UnboundedReceiver<WebSocket>,
 ) -> WebSocket {
+    let mut socket = reconnect_data_socket(registry, sockets).await;
+    assert_tick_replay(&mut socket).await;
+    socket
+}
+
+async fn reconnect_data_socket(
+    registry: &SocketReconnectRegistry,
+    sockets: &mut tokio::sync::mpsc::UnboundedReceiver<WebSocket>,
+) -> WebSocket {
     let handle = registry
         .handle(*COINBASE_CLIENT_ID, Ustr::from("coinbase-data-streams"))
         .unwrap();
@@ -957,9 +969,7 @@ async fn reconnect_tick_socket(
         handle.request_reconnect(),
         SocketReconnectRequestOutcome::Accepted
     );
-    let mut socket = next_tick_socket(sockets).await;
-    assert_tick_replay(&mut socket).await;
-    socket
+    next_tick_socket(sockets).await
 }
 
 async fn assert_tick_routes(
@@ -1112,7 +1122,7 @@ async fn test_data_client_routes_mixed_tick_aliases(
     #[case] alias_channel: CoinbaseWsChannel,
     #[case] canonical_channel: CoinbaseWsChannel,
 ) {
-    let (mut client, mut rx, mut sockets, _) = tick_client(true).await;
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
     connect_tick_client(&mut client, &mut rx).await;
     let mut socket = next_tick_socket(&mut sockets).await;
 
@@ -1161,7 +1171,7 @@ async fn test_data_client_routes_mixed_tick_aliases(
 #[case::both_owners(&[ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT])]
 #[tokio::test]
 async fn test_data_client_resolves_tick_aliases_after_bootstrap(#[case] owners: &[&str]) {
-    let (mut client, mut rx, mut sockets, _) = tick_client(true).await;
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
 
     for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
         for product in owners {
@@ -1191,7 +1201,8 @@ async fn test_data_client_resolves_tick_aliases_after_bootstrap(#[case] owners: 
 #[case::shared_topic(true)]
 #[tokio::test]
 async fn test_data_client_resolves_tick_aliases_on_retry(#[case] canonical_active: bool) {
-    let (mut client, mut rx, mut sockets, registry) = tick_client(false).await;
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(false, create_data_client_config).await;
     connect_tick_client(&mut client, &mut rx).await;
     let mut socket = next_tick_socket(&mut sockets).await;
 
@@ -1291,7 +1302,8 @@ async fn test_data_client_shares_tick_topics_until_last_owner_leaves(
     #[case] retiring: &str,
     #[case] surviving: &str,
 ) {
-    let (mut client, mut rx, mut sockets, registry) = tick_client(true).await;
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(true, create_data_client_config).await;
     connect_tick_client(&mut client, &mut rx).await;
     let mut socket = next_tick_socket(&mut sockets).await;
     let owners = [CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT];
@@ -2944,7 +2956,8 @@ async fn test_data_client_shares_candle_topic_until_last_owner_leaves(
     #[case] retiring: &str,
     #[case] surviving: &str,
 ) {
-    let (mut client, mut rx, mut sockets, registry) = tick_client(true).await;
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(true, create_data_client_config).await;
     connect_tick_client(&mut client, &mut rx).await;
     let mut socket = next_tick_socket(&mut sockets).await;
     let candle_channel = CoinbaseWsChannel::Candles;
@@ -3037,6 +3050,247 @@ async fn test_data_client_shares_candle_topic_until_last_owner_leaves(
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_preconnect_book_alias_survives_reconnect_and_reset_retires_demand() {
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(true, |addr| CoinbaseDataClientConfig {
+            book_snapshot_timeout_secs: 0,
+            ..create_data_client_config(addr)
+        })
+        .await;
+
+    let alias = InstrumentId::from("BTC-USDC.COINBASE");
+    let canonical = InstrumentId::from("BTC-USD.COINBASE");
+
+    let wire_subscribe = tick_command(
+        "subscribe",
+        CoinbaseWsChannel::Level2,
+        CANONICAL_TICK_PRODUCT,
+    );
+    let fixture = "ws_l2_data_snapshot.json";
+
+    client.subscribe_book_deltas(subscribe_book(alias)).unwrap();
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    assert_eq!(next_tick_command(&mut socket).await, wire_subscribe);
+    let initial = book_deltas_from_frame(&mut socket, &mut rx, alias, fixture, 0).await;
+
+    let mut socket = reconnect_data_socket(&registry, &mut sockets).await;
+    assert_eq!(next_tick_command(&mut socket).await, wire_subscribe);
+    let replayed = book_deltas_from_frame(&mut socket, &mut rx, alias, fixture, 0).await;
+
+    client.reset().unwrap();
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    client
+        .subscribe_book_deltas(subscribe_book(canonical))
+        .unwrap();
+    assert_eq!(next_tick_command(&mut socket).await, wire_subscribe);
+    let fresh = book_deltas_from_frame(&mut socket, &mut rx, canonical, fixture, 0).await;
+
+    assert_eq!(initial.deltas[1].order.price.to_string(), "68900.000");
+    assert_eq!(replayed.deltas[1].order.price.to_string(), "68900.000");
+    assert_eq!(fresh.deltas[1].order.price.to_string(), "68900.00");
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_data_client_retires_book_alias_before_canonical_subscription() {
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let alias = InstrumentId::from("BTC-USDC.COINBASE");
+    let canonical = InstrumentId::from("BTC-USD.COINBASE");
+    let book_command =
+        |action| tick_command(action, CoinbaseWsChannel::Level2, CANONICAL_TICK_PRODUCT);
+
+    let unsubscribe = |id| {
+        UnsubscribeBookDeltas::new(
+            id,
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+
+    client.subscribe_book_deltas(subscribe_book(alias)).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("subscribe")
+    );
+    let fixture = "ws_l2_data_snapshot.json";
+    let initial = book_deltas_from_frame(&mut socket, &mut rx, alias, fixture, 0).await;
+    assert_eq!(initial.deltas[1].order.price.to_string(), "68900.000");
+    assert_eq!(initial.deltas[1].order.size.to_string(), "1.500000");
+
+    client.unsubscribe_book_deltas(&unsubscribe(alias)).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("unsubscribe")
+    );
+    client
+        .subscribe_book_deltas(subscribe_book(canonical))
+        .unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("subscribe")
+    );
+
+    // The ticker write follows confirmation of the second book write on this socket
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+    );
+    let mut fresh = load_json(fixture);
+    fresh["events"][0]["updates"][0]["new_quantity"] = json!("3.12345678");
+    let snapshot = send_book_frame(&mut socket, &mut rx, canonical, fresh, 1).await;
+    let update_fixture = "ws_l2_data_update.json";
+    let updates = load_json(update_fixture);
+    let update = send_book_frame(&mut socket, &mut rx, canonical, updates, 2).await;
+
+    assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+    assert_book_levels(
+        &snapshot.deltas[1..],
+        &[
+            (BookAction::Add, OrderSide::Buy, "68900.00", "3.12345678"),
+            (BookAction::Add, OrderSide::Buy, "68899.50", "0.75000000"),
+            (BookAction::Add, OrderSide::Buy, "68899.00", "2.30000000"),
+            (BookAction::Add, OrderSide::Sell, "68901.00", "0.50000000"),
+            (BookAction::Add, OrderSide::Sell, "68901.50", "1.20000000"),
+            (BookAction::Add, OrderSide::Sell, "68902.00", "0.80000000"),
+        ],
+    );
+    assert_book_levels(
+        &update.deltas,
+        &[
+            (BookAction::Update, OrderSide::Buy, "68900.00", "2.00000000"),
+            (
+                BookAction::Delete,
+                OrderSide::Sell,
+                "68901.00",
+                "0.00000000",
+            ),
+        ],
+    );
+
+    client
+        .unsubscribe_book_deltas(&unsubscribe(canonical))
+        .unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("unsubscribe")
+    );
+
+    for (sequence, filename) in [(3, update_fixture), (4, "ws_ticker.json")] {
+        let frame = load_json(filename);
+        send_frame(&mut socket, frame, sequence).await;
+    }
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("ticker deadline after book unsubscribe")
+        .expect("data event channel open");
+
+    let DataEvent::Data(Data::Quote(quote)) = event else {
+        panic!("Expected only the ticker after book unsubscribe, received {event:?}");
+    };
+
+    assert_eq!(quote.instrument_id, canonical);
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+    );
+    client.disconnect().await.unwrap();
+}
+
+fn subscribe_book(id: InstrumentId) -> SubscribeBookDeltas {
+    SubscribeBookDeltas::new(
+        id,
+        BookType::L2_MBP,
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        false,
+        None,
+        None,
+    )
+}
+
+async fn book_deltas_from_frame(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    id: InstrumentId,
+    filename: &str,
+    sequence: u64,
+) -> OrderBookDeltas {
+    let frame = load_json(filename);
+    let deltas = send_book_frame(socket, rx, id, frame, sequence).await;
+    assert_eq!(deltas.deltas.len(), 7);
+    assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+    deltas
+}
+
+async fn send_book_frame(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    id: InstrumentId,
+    frame: Value,
+    sequence: u64,
+) -> OrderBookDeltas {
+    send_frame(socket, frame, sequence).await;
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("book deltas deadline")
+        .expect("data event channel open");
+
+    let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
+        panic!("Expected book deltas, received {event:?}");
+    };
+
+    assert_eq!(deltas.instrument_id, id);
+
+    for delta in &deltas.deltas {
+        assert_eq!(delta.instrument_id, id);
+    }
+
+    *deltas
+}
+
+async fn send_frame(socket: &mut WebSocket, mut frame: Value, sequence: u64) {
+    frame["sequence_num"] = json!(sequence);
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+fn assert_book_levels(levels: &[OrderBookDelta], expected: &[(BookAction, OrderSide, &str, &str)]) {
+    assert_eq!(levels.len(), expected.len());
+
+    for (level, &(action, side, price, size)) in levels.iter().zip(expected) {
+        assert_eq!(level.action, action);
+        assert_eq!(level.order.side, Some(side));
+        assert_eq!(level.order.price.to_string(), price);
+        assert_eq!(level.order.size.to_string(), size);
+    }
+}
+
+#[rstest]
 #[case::canonical_book(CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT, "68900.00", "1.50000000")]
 #[case::aliased_book(ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT, "68900.000", "1.500000")]
 #[tokio::test]
@@ -3046,7 +3300,7 @@ async fn test_data_client_routes_candle_and_book_aliases_independently(
     #[case] price: &str,
     #[case] size: &str,
 ) {
-    let (mut client, mut rx, mut sockets, _) = tick_client(true).await;
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
     connect_tick_client(&mut client, &mut rx).await;
     let mut socket = next_tick_socket(&mut sockets).await;
     let book_id = InstrumentId::from(format!("{book_product}.COINBASE").as_str());

@@ -71,16 +71,19 @@ use super::{
         DeribitOrderParams, NautilusWsMessage,
     },
 };
-use crate::common::{
-    capabilities,
-    consts::{
-        DERIBIT_BOOK_DEFAULT_DEPTH, DERIBIT_TESTNET_WS_URL, DERIBIT_WS_HEARTBEAT_SECS,
-        DERIBIT_WS_ORDER_KEY, DERIBIT_WS_ORDER_QUOTA, DERIBIT_WS_SUBSCRIPTION_KEY,
-        DERIBIT_WS_SUBSCRIPTION_QUOTA, DERIBIT_WS_URL,
+use crate::{
+    common::{
+        capabilities,
+        consts::{
+            DERIBIT_BOOK_DEFAULT_DEPTH, DERIBIT_TESTNET_WS_URL, DERIBIT_WS_HEARTBEAT_SECS,
+            DERIBIT_WS_ORDER_KEY, DERIBIT_WS_ORDER_QUOTA, DERIBIT_WS_SUBSCRIPTION_KEY,
+            DERIBIT_WS_SUBSCRIPTION_QUOTA, DERIBIT_WS_URL,
+        },
+        credential::{Credential, credential_env_vars},
+        enums::DeribitEnvironment,
+        parse::{bar_spec_to_resolution, ensure_supported_bar_price_type},
     },
-    credential::{Credential, credential_env_vars},
-    enums::DeribitEnvironment,
-    parse::{bar_spec_to_resolution, ensure_supported_bar_price_type},
+    config::validate_heartbeat_interval,
 };
 
 /// Authentication timeout in seconds.
@@ -133,6 +136,7 @@ pub struct DeribitWebSocketClient {
     book_stale_threshold_secs: u64,
     cancellation_token: CancellationToken,
     account_id: Option<AccountId>,
+    portfolio_for_execution: bool,
     bars_timestamp_on_close: bool,
     subscribe_errors: Arc<Mutex<Vec<String>>>,
     transport_backend: TransportBackend,
@@ -163,7 +167,8 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if only one of `api_key` or `api_secret` is provided.
+    /// Returns an error if the heartbeat interval is outside [10, 300] seconds or only one of
+    /// `api_key` or `api_secret` is provided.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         url: Option<String>,
@@ -201,6 +206,8 @@ impl DeribitWebSocketClient {
         transport_backend: TransportBackend,
         proxy_url: Option<String>,
     ) -> anyhow::Result<Self> {
+        validate_heartbeat_interval(heartbeat_interval)?;
+
         let url = url.unwrap_or_else(|| match environment {
             DeribitEnvironment::Testnet => DERIBIT_TESTNET_WS_URL.to_string(),
             DeribitEnvironment::Mainnet => DERIBIT_WS_URL.to_string(),
@@ -250,6 +257,7 @@ impl DeribitWebSocketClient {
             book_stale_threshold_secs: 120,
             cancellation_token: CancellationToken::new(),
             account_id: None,
+            portfolio_for_execution: false,
             bars_timestamp_on_close: true,
             subscribe_errors: Arc::new(Mutex::new(Vec::new())),
             transport_backend,
@@ -262,6 +270,11 @@ impl DeribitWebSocketClient {
         self.signal.store(true, Ordering::Relaxed);
         self.handler_tasks.begin_shutdown();
         self.cancellation_token.cancel();
+    }
+
+    pub(crate) fn with_portfolio_for_execution(mut self, enabled: bool) -> Self {
+        self.portfolio_for_execution = enabled;
+        self
     }
 
     /// Configures socket state reporting and reconnect control.
@@ -316,7 +329,7 @@ impl DeribitWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if initialization fails.
+    /// Returns an error if the heartbeat interval is outside [10, 300] seconds.
     pub fn new_unauthenticated(
         url: Option<String>,
         heartbeat_interval: u64,
@@ -734,7 +747,8 @@ impl DeribitWebSocketClient {
             self.subscribe_errors.clone(),
         )
         .with_cancellation_token(self.handler_tasks.cancellation_token())
-        .with_instruments_cache(Arc::clone(&self.instruments_cache));
+        .with_instruments_cache(Arc::clone(&self.instruments_cache))
+        .with_portfolio_for_execution(self.portfolio_for_execution);
 
         handler = self.attach_private_session(&ws_client, handler);
 
@@ -1829,6 +1843,7 @@ impl DeribitWebSocketClient {
             trader_id,
             strategy_id,
             instrument_id,
+            None,
         );
         self.send_order_command(command, None)
     }
@@ -2182,6 +2197,7 @@ pub(crate) fn order_command(
     trader_id: TraderId,
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
+    causation_id: Option<UUID4>,
 ) -> HandlerCommand {
     log::debug!(
         "Preparing {} order: instrument={}, amount={}, price={:?}, client_order_id={}",
@@ -2194,6 +2210,7 @@ pub(crate) fn order_command(
 
     match order_side {
         OrderSide::Buy => HandlerCommand::Buy {
+            causation_id,
             params,
             client_order_id,
             trader_id,
@@ -2201,6 +2218,7 @@ pub(crate) fn order_command(
             instrument_id,
         },
         OrderSide::Sell => HandlerCommand::Sell {
+            causation_id,
             params,
             client_order_id,
             trader_id,
@@ -2245,6 +2263,7 @@ fn grouped_book_channel(
 #[cfg(test)]
 mod tests {
     use futures_util::StreamExt;
+    use nautilus_common::config::ConfigError;
     use nautilus_core::UnixNanos;
     use rstest::rstest;
 
@@ -2257,6 +2276,51 @@ mod tests {
         },
         http::models::DeribitInstrument,
     };
+
+    #[rstest]
+    #[case::zero(0)]
+    #[case::below_minimum(9)]
+    #[case::above_maximum(301)]
+    fn test_new_rejects_invalid_heartbeat_interval(#[case] interval: u64) {
+        let error = DeribitWebSocketClient::new(
+            None,
+            Some("test-key".to_string()),
+            Some("test-secret".to_string()),
+            interval,
+            None,
+            DeribitEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<ConfigError>(),
+            Some(&ConfigError::range(
+                "heartbeat_interval_secs",
+                format!("must be in range [10, 300] seconds, was {interval} seconds"),
+            )),
+        );
+    }
+
+    #[rstest]
+    #[case::minimum(10)]
+    #[case::maximum(300)]
+    fn test_new_accepts_heartbeat_interval_boundary(#[case] interval: u64) {
+        let client = DeribitWebSocketClient::new(
+            None,
+            Some("test-key".to_string()),
+            Some("test-secret".to_string()),
+            interval,
+            None,
+            DeribitEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(client.heartbeat_interval, Some(interval));
+    }
 
     #[rstest]
     fn shutdown_from_a_clone_cancels_the_active_retry_token() {
@@ -3012,6 +3076,7 @@ mod tests {
                 TraderId::from("TESTER-001"),
                 StrategyId::from("S-001"),
                 InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+                None,
             )
         };
 

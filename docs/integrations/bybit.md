@@ -111,6 +111,18 @@ Historical bar requests require the `LAST` price type. The adapter rejects unsup
 before sending a request to Bybit. The [Bybit trade kline endpoint](https://bybit-exchange.github.io/docs/v5/market/kline)
 returns aggregated candles over a time range for Spot, Linear, and Inverse.
 
+The data client and the HTTP client return completed bars in chronological order and keep the
+most recent matches when you set a `limit`.
+
+- The **data client** selects bars by close time (`ts_init`), including bars that close exactly
+  at `start` or `end`.
+- **Direct HTTP requests** through `BybitHttpClient.request_bars` send `start` and `end` to Bybit
+  as millisecond bounds on candle open times. A bar can therefore close after `end`.
+- **Historical timestamps** use the close time for `ts_init`. A historical monthly bar closes at
+  midnight UTC on the first day of the next month. To use the open time for `ts_event` only,
+  set `bars_timestamp_on_close=False` on the data client or pass `timestamp_on_close=False`
+  to the HTTP method.
+
 The data client completes an accepted request with its original ID. Failed instrument list,
 trade, bar, and funding rate requests can include validated rows in the failure response.
 
@@ -278,6 +290,23 @@ Bybit's current testnet guidance also notes:
   account.
 - Bybit currently documents testnet account setup through a desktop browser.
 
+### Endpoint overrides
+
+The adapter checks overrides in use before connecting. On recognized Bybit hosts, each
+endpoint must match the selected environment, transport, and WebSocket route (public,
+private, or trade). Use the exact WebSocket path for the route. Set `base_url_http` to the
+REST origin without an endpoint path, query, or fragment. The data client ignores
+`base_url_ws_private`. Demo execution ignores `base_url_ws_trade`.
+
+- For an official `base_url_ws_public` override, configure one product and use its public
+  route. An empty `product_types` list selects Linear. Demo uses `stream.bybit.com` for
+  its official public stream and keeps [Demo endpoints](#demo-trading) for REST and
+  private WebSockets.
+- With no public override, the adapter uses the default WebSocket URL for each product.
+- The adapter uses the same public override URL for every configured product on a custom gateway.
+  The gateway must serve each product. The adapter passes custom URLs through without inferring
+  their environment or products.
+
 ### Japan API endpoints
 
 Set `base_url_http` to the Japan REST origin for the selected `BybitEnvironment`. Use credentials
@@ -293,9 +322,7 @@ Japan WebSocket connectivity and authenticated REST access remain unverified. Be
 client that uses the regional WebSocket hostname, verify that the hostname resolves and the
 required endpoints are reachable from your deployment.
 
-Select one product when setting `base_url_ws_public`. The adapter uses the complete override URL
-for every configured product, so the path must match the selected product. Run the public-data
-example with `BYBIT_API_KEY` and `BYBIT_API_SECRET` unset.
+Run the public-data example with `BYBIT_API_KEY` and `BYBIT_API_SECRET` unset.
 
 ```python
 from nautilus_trader.adapters.bybit import BybitDataClientConfig
@@ -326,6 +353,15 @@ For Japan testnet REST, use `BybitEnvironment.TESTNET` with
 mainnet only. With a REST override alone, the adapter uses the [global testnet WebSocket URLs](#testnet)
 on `stream-testnet.bybit.com`. Confirm the WebSocket endpoints for your account before connecting
 with Japan testnet credentials.
+
+### Flatten command environment
+
+The `bybit-flatten` binary in `nautilus-bybit` closes open Linear and Inverse positions with
+reduce-only market orders. It attempts to cancel working orders on those symbols first.
+
+Set `BYBIT_DEMO=true` for Demo or `BYBIT_TESTNET=true` for Testnet. The command selects Mainnet
+when each selector is unset or `false`. It rejects invalid values or two `true` selectors before
+connecting to Bybit. It also stops if it finds an `.env` file that it cannot load.
 
 ## API key compliance permissions
 
@@ -537,7 +573,7 @@ reconciliation.
   It applies confirmations as each page arrives, then checks unresolved orders individually,
   including after a history read fails.
 - The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
-  The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
+  The adapter waits `retry_delay_initial_ms` between polling rounds.
 - If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
   stay open locally until a later update or reconciliation confirms closure.
 
@@ -1259,7 +1295,8 @@ The UID limiter includes the documented lower-rate account and user routes, 50-r
 routes, product-specific order routes, cancel-all limits, and weighted batch operations. Within one
 process, transaction-log requests to the same REST host with the same API key share one
 25-request-per-second quota across category filters. Withdrawal history allows 300 requests
-per rolling minute. Each withdrawal-history attempt budgets one extra minute for a quota wait. HTTP
+per rolling minute. Each withdrawal-history attempt
+[budgets one extra minute](#rest-timeouts-and-retries) for a quota wait. HTTP
 and trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count
 reaches zero.
@@ -1428,9 +1465,42 @@ For complete details on Bybit's fee structure and currency rules, refer to:
 ## Configuration
 
 Both clients use `[BybitProductType.LINEAR]` when `product_types` is omitted or empty. The Python
-config constructors and Rust client constructors reject duplicate product types. For execution,
-validation also covers `load_ids` and the fast execution restrictions below. The Python execution
-config constructor validates the `smp_type` string as well.
+config constructors and Rust client constructors reject duplicate product types and conflicting
+[endpoint overrides](#endpoint-overrides). For execution, validation also covers `load_ids` and
+the fast execution restrictions below. The Python execution config constructor validates the
+`smp_type` string as well.
+
+The same constructors reject these connection settings, with an error that names the field:
+
+- **Both clients**: a zero `http_timeout_secs`, `retry_delay_initial_ms`, or
+  `heartbeat_interval_secs`; a `retry_delay_max_ms` below `retry_delay_initial_ms`; or a blank
+  `proxy_url` or endpoint override that the client uses.
+- **Execution client**: a zero `auth_timeout_secs` or `recv_window_ms`, or a blank `api_key` or
+  `api_secret`. Client construction also rejects a blank credential from the environment.
+
+### REST timeouts and retries
+
+These limits apply to every REST request:
+
+- **Request**: `http_timeout_secs` covers sending the request and reading the response. It starts
+  after any wait for local rate-limit quota.
+- **Attempt**: the quota wait and the request share 60 seconds, or `http_timeout_secs` when longer.
+  Withdrawal history adds 60 seconds to this limit. A quota wait shortens the request when less than
+  `http_timeout_secs` remains. At 60 seconds or more, any wait does so. Withdrawal history first
+  absorbs a wait of up to 60 seconds.
+- **Operation**: all attempts and retry delays share 180 seconds, or the attempt limit when longer.
+  A retry gets only the time that remains.
+
+Only reads retry, up to `max_retries` times. The adapter makes one attempt for each write. The HTTP
+transport may resend a request that the server refused without processing it. A write that times out
+may still have reached Bybit.
+
+### WebSocket heartbeats
+
+`heartbeat_interval_secs` accepts any positive value. Bybit
+[recommends a ping every 20 seconds](https://bybit-exchange.github.io/docs/v5/ws/connect#how-to-send-the-heartbeat-packet),
+which is the default. In general, it closes a connection after 10 minutes without a ping or stream
+data, so a longer interval can drop a quiet connection.
 
 ### Data client configuration options
 
@@ -1447,7 +1517,7 @@ API credentials.
 | `base_url_ws_public`               | `None`     | Override for the public WebSocket URL.                                                                          |
 | `base_url_ws_private`              | `None`     | Unused by the data client.                                                                                      |
 | `proxy_url`                        | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                           |
-| `http_timeout_secs`                | `60`       | Timeout (seconds) for REST requests.                                                                            |
+| `http_timeout_secs`                | `60`       | Timeout (seconds) for each REST request. See [REST timeouts and retries](#rest-timeouts-and-retries).           |
 | `max_retries`                      | `3`        | Maximum retry attempts for REST reads.                                                                          |
 | `retry_delay_initial_ms`           | `1,000`    | Initial retry delay for REST reads (milliseconds).                                                              |
 | `retry_delay_max_ms`               | `10,000`   | Maximum retry delay for REST reads (milliseconds).                                                              |
@@ -1471,7 +1541,7 @@ API credentials.
 | `base_url_ws_private`       | `None`     | Override for the private WebSocket base URL.                                                                                 |
 | `base_url_ws_trade`         | `None`     | Trade WebSocket URL override for Mainnet and Testnet.                                                                        |
 | `proxy_url`                 | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                                        |
-| `http_timeout_secs`         | `60`       | REST request timeout and total cancel-all confirmation deadline (seconds).                                                   |
+| `http_timeout_secs`         | `60`       | Timeout (seconds) for each [REST request](#rest-timeouts-and-retries) and for cancel-all with its confirmation.              |
 | `max_retries`               | `3`        | Maximum retry attempts for REST reads.                                                                                       |
 | `retry_delay_initial_ms`    | `1,000`    | Initial REST read retry delay and cancel-all polling interval (milliseconds).                                                |
 | `retry_delay_max_ms`        | `10,000`   | Maximum REST read retry delay (milliseconds).                                                                                |
@@ -1520,10 +1590,13 @@ For Bybit testnet clients, you can set:
 We recommend using environment variables to manage your credentials.
 :::
 
-At startup, the execution client queues WebSocket authentication and private subscription requests,
-and reads the account state over signed REST. Startup can complete before Bybit acknowledges the
-WebSocket requests. Trade WebSocket order commands wait for authentication before sending. Check
-your key's permissions for the trading operations you intend to use.
+At startup, the execution client waits for private WebSocket authentication before requesting
+private topic subscriptions. On Mainnet and Testnet, startup also requires trade WebSocket
+authentication. Demo uses REST for orders. The client loads the initial account state over signed
+REST. Startup completes with the required WebSockets connected and authenticated, while private
+subscription acknowledgments can still be pending. The low-level `BybitWebSocketClient` waits
+for authentication before sending trade WebSocket order commands. Check your key's permissions
+for the trading operations you intend to use.
 
 ## Contributing
 
