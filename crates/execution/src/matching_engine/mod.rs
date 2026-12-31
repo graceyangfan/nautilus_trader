@@ -89,7 +89,7 @@ use self::{
     orders::{MatchingOrders, OtoCommand, PendingTrigger},
 };
 use crate::{
-    engine::netting_position_id,
+    engine::{netting_position_id, validate_quantity_fee_account},
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     models::{
         fee::{FeeModel, FeeModelHandle},
@@ -5975,6 +5975,36 @@ impl OrderMatchingEngine {
             &self.instrument,
             underlying_px,
         )?;
+        let quantity_commission = self.fee_model.get_quantity_commission(
+            &commission_order,
+            last_qty,
+            last_px,
+            &self.instrument,
+        )?;
+        if let Some(fee) = quantity_commission {
+            anyhow::ensure!(
+                order.order_side() == OrderSide::Buy && !fee.is_zero() && fee < last_qty,
+                "Inventory fee requires a buy fill and positive fee smaller than gross quantity"
+            );
+            anyhow::ensure!(
+                commission.is_zero(),
+                "Inventory fee and currency commission are mutually exclusive"
+            );
+            let account_id = order
+                .account_id()
+                .or_else(|| self.account_ids.get(&order.trader_id()).copied())
+                .ok_or_else(|| anyhow::anyhow!("quantity fee account missing"))?;
+            validate_quantity_fee_account(&self.cache.borrow(), account_id, order.instrument_id())?;
+            let net = last_qty.as_decimal() - fee.as_decimal();
+            let precision = self
+                .instrument
+                .size_precision()
+                .max(net.normalize().scale() as u8);
+            anyhow::ensure!(
+                Quantity::from_decimal_dp(net, precision)?.as_decimal() == net,
+                "Inventory fee loses position precision"
+            );
+        }
 
         let (venue_order_id, reduce_only_order_ids) =
             self.begin_order_fill(order, new_filled_qty, position);
@@ -5987,6 +6017,7 @@ impl OrderMatchingEngine {
             self.instrument.quote_currency(),
             commission,
             liquidity_side,
+            quantity_commission,
         );
 
         self.with_causation(Some(fill_event_id), |engine| {
@@ -8517,6 +8548,7 @@ impl OrderMatchingEngine {
         quote_currency: Currency,
         commission: Money,
         liquidity_side: LiquiditySide,
+        quantity_commission: Option<Quantity>,
     ) -> UUID4 {
         debug_assert!(
             last_qty <= order.quantity(),
@@ -8532,7 +8564,7 @@ impl OrderMatchingEngine {
 
         let event_id = UUID4::new();
 
-        let fill = OrderFilled::new(
+        let mut fill = OrderFilled::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8555,6 +8587,7 @@ impl OrderMatchingEngine {
             None,
             self.causation_id.get(),
         );
+        fill.quantity_commission = quantity_commission;
 
         self.record_pending_fill(&fill);
         self.dispatch_order_event(OrderEventAny::Filled(fill));
@@ -8597,6 +8630,9 @@ impl OrderMatchingEngine {
         } else {
             -fill.last_qty.as_decimal()
         };
+        if let Some(fee) = fill.quantity_commission {
+            quantity_change -= fee.as_decimal();
+        }
 
         if matches!(
             self.instrument,

@@ -33,6 +33,21 @@ use crate::{
 
 /// Determines the commission for an order fill.
 pub trait FeeModel {
+    /// Returns an optional positive inventory-denominated fee for a buy fill.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the inventory fee cannot be calculated.
+    fn get_quantity_commission(
+        &self,
+        _order: &OrderAny,
+        _fill_quantity: Quantity,
+        _fill_px: Price,
+        _instrument: &InstrumentAny,
+    ) -> anyhow::Result<Option<Quantity>> {
+        Ok(None)
+    }
+
     /// Calculates commission for a fill.
     ///
     /// For options, `underlying_px` is the price of the underlying instrument when available.

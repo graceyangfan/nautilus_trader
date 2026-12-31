@@ -25,6 +25,7 @@ use std::{
 use nautilus_common::{cache::Cache, clock::VirtualClock, messages::execution::ModifyOrder};
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 use nautilus_model::{
+    accounts::{Account, CashAccount},
     data::{
         Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, InstrumentClose, MarkPriceUpdate,
         OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
@@ -38,6 +39,7 @@ use nautilus_model::{
     },
     events::{
         OrderEventAny, OrderEventType, OrderReleased,
+        account::stubs::cash_account_state,
         order::spec::{OrderPendingCancelSpec, OrderPendingUpdateSpec},
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
@@ -2896,6 +2898,109 @@ fn test_fill_order_does_not_cache_filled_qty_when_fee_model_fails() {
     assert!(result.is_err());
     assert_eq!(engine.cached_filled_qty_len(), 0);
     assert!(events.borrow().is_empty());
+}
+
+struct InventoryFee {
+    shares: Quantity,
+    cash: Money,
+}
+
+impl FeeModel for InventoryFee {
+    fn get_quantity_commission(
+        &self,
+        _order: &OrderAny,
+        _fill_quantity: Quantity,
+        _fill_px: Price,
+        _instrument: &InstrumentAny,
+    ) -> anyhow::Result<Option<Quantity>> {
+        Ok(Some(self.shares))
+    }
+
+    fn get_commission(
+        &self,
+        _order: &OrderAny,
+        _fill_quantity: Quantity,
+        _fill_px: Price,
+        _instrument: &InstrumentAny,
+        _underlying_px: Option<Price>,
+    ) -> anyhow::Result<Money> {
+        Ok(self.cash)
+    }
+}
+
+#[rstest]
+#[case::calculated_non_binary(true, OrderSide::Buy, "0.001", "0 USDT", false)]
+#[case::sell(false, OrderSide::Sell, "0.001", "0 USDT", false)]
+#[case::zero(false, OrderSide::Buy, "0.000", "0 USDT", false)]
+#[case::entire_fill(false, OrderSide::Buy, "1.000", "0 USDT", false)]
+#[case::fractional_unit(false, OrderSide::Buy, "0.0001", "0 USDT", true)]
+#[case::mixed_fees(false, OrderSide::Buy, "0.001", "1 USDT", false)]
+fn test_fill_order_validates_inventory_fee_before_dispatch(
+    #[case] calculated: bool,
+    #[case] side: OrderSide,
+    #[case] shares: &str,
+    #[case] cash: &str,
+    #[case] accepted: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let mut state = cash_account_state();
+    state.account_id = AccountId::from("ACCOUNT-001");
+    let account = CashAccount::new(state, calculated, false);
+    let account_id = account.id();
+    let mut cache = Cache::default();
+    cache.add_account(account.into()).unwrap();
+    cache.add_instrument(instrument.clone()).unwrap();
+    let mut engine = OrderMatchingEngine::new(
+        instrument.clone(),
+        1,
+        FillModelHandle::default(),
+        FeeModelHandle::new(InventoryFee {
+            shares: Quantity::from(shares),
+            cash: Money::from(cash),
+        }),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Cash,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::new(RefCell::new(cache)),
+        OrderMatchingEngineConfig::default(),
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let handler = Rc::clone(&events);
+    engine.set_event_handler(Rc::new(move |event| handler.borrow_mut().push(event)));
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .side(side)
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    engine.account_ids.insert(order.trader_id(), account_id);
+
+    let result = engine.fill_order(
+        &order,
+        (Price::from("1500.00"), Quantity::from("1.000")),
+        LiquiditySide::Taker,
+        None,
+        None,
+        None,
+    );
+
+    if accepted {
+        result.unwrap();
+        let events = events.borrow();
+        let [OrderEventAny::Filled(fill)] = events.as_slice() else {
+            panic!("Expected one fill");
+        };
+        assert_eq!(fill.quantity_commission, Some(Quantity::from(shares)));
+        let mut fill = fill.clone();
+        fill.position_id = Some(PositionId::from("P-001"));
+        let position = Position::new_checked(&instrument, fill).unwrap();
+        assert_eq!(position.quantity.as_decimal(), dec!(0.9999));
+    } else {
+        assert!(result.is_err());
+        assert!(engine.orders.cached_filled_qty.borrow().is_empty());
+        assert!(events.borrow().is_empty());
+    }
 }
 
 struct FailingFeeModel;

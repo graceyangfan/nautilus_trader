@@ -281,6 +281,7 @@ impl OrderMatchingEngine {
             self.instrument.quote_currency(),
             commission,
             context.liquidity_side,
+            None,
         );
 
         self.with_causation(Some(fill_event_id), |engine| {

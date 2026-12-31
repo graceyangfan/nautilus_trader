@@ -60,6 +60,17 @@ impl Debug for FeeModelHandle {
 }
 
 impl FeeModel for FeeModelHandle {
+    fn get_quantity_commission(
+        &self,
+        order: &OrderAny,
+        fill_quantity: Quantity,
+        fill_px: Price,
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<Option<Quantity>> {
+        self.0
+            .get_quantity_commission(order, fill_quantity, fill_px, instrument)
+    }
+
     fn get_commission(
         &self,
         order: &OrderAny,

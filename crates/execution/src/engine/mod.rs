@@ -3651,13 +3651,7 @@ impl ExecutionEngine {
             return Ok(());
         }
 
-        let account = cache
-            .account(&fill.account_id)
-            .ok_or_else(|| anyhow::anyhow!("quantity fee account missing"))?;
-        anyhow::ensure!(
-            account.account_type() == AccountType::Cash && !account.calculated_account_state(),
-            "quantity commission requires a reported cash account"
-        );
+        validate_quantity_fee_account(&cache, fill.account_id, fill.instrument_id)?;
         anyhow::ensure!(!restatement, "quantity fee restatements are unsupported");
 
         if let Some(position) = position {
@@ -4981,6 +4975,26 @@ impl ExecutionEngine {
                 .expect("own order book was ensured above")
         })
     }
+}
+
+pub(crate) fn validate_quantity_fee_account(
+    cache: &Cache,
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<()> {
+    let account = cache
+        .account(&account_id)
+        .ok_or_else(|| anyhow::anyhow!("quantity fee account missing"))?;
+    anyhow::ensure!(
+        account.account_type() == AccountType::Cash
+            && (!account.calculated_account_state()
+                || matches!(
+                    cache.instrument(&instrument_id),
+                    Some(InstrumentAny::BinaryOption(_))
+                )),
+        "quantity commission requires a reported cash account or calculated binary cash account"
+    );
+    Ok(())
 }
 
 pub(crate) fn netting_position_id(
