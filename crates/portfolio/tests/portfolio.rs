@@ -4981,6 +4981,103 @@ fn test_update_positions(mut portfolio: Portfolio, instrument_audusd: Instrument
 }
 
 #[rstest]
+fn test_expired_binary_retirement_is_scoped_and_preserves_reported_cash() {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+    let account = AccountId::new("SIM-001");
+    portfolio.update_account(&get_cash_account(Some(account.as_str())));
+    let before = cache.borrow().account(&account).unwrap().balances();
+    let id = InstrumentId::from("BINARY-A.SIM");
+    let instrument = InstrumentAny::BinaryOption(BinaryOption {
+        id,
+        raw_symbol: Symbol::from("BINARY-A"),
+        currency: Currency::USD(),
+        activation_ns: 1.into(),
+        expiration_ns: 100.into(),
+        ..binary_option()
+    });
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    let first = PositionId::new("P-ONE");
+    let second = PositionId::new("P-TWO");
+    for (pid, qty) in [(first, "3.00"), (second, "4.00")] {
+        let fill = OrderFilledSpec::builder()
+            .account_id(account)
+            .instrument_id(id)
+            .position_id(pid)
+            .last_qty(Quantity::from(qty))
+            .last_px(Price::from("0.400"))
+            .currency(Currency::USD())
+            .build();
+        let position = Position::new(&instrument, fill);
+        cache
+            .borrow_mut()
+            .add_position_without_order(&position, OmsType::Hedging)
+            .unwrap();
+        portfolio.update_position(&PositionEvent::PositionOpened(get_open_position(&position)));
+    }
+    assert_eq!(portfolio.net_position(&id), dec!(7));
+    clock.borrow_mut().advance_time(99.into(), true);
+    assert!(!portfolio.purge_expired_binary_position(first));
+    clock.borrow_mut().advance_time(100.into(), true);
+    cache.borrow_mut().purge_position(first, false).unwrap();
+    assert!(cache.borrow().is_position_open(&first));
+
+    // The strategy may have queued a submit which is not yet open or in flight.
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.00"))
+        .build();
+    let cid = order.client_order_id();
+    let submitted = order_submitted(
+        order.trader_id(),
+        order.strategy_id(),
+        id,
+        cid,
+        account,
+        uuid4(),
+    );
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, true)
+        .unwrap();
+    assert!(!portfolio.purge_expired_binary_position(first));
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Submitted(submitted))
+        .unwrap();
+    assert!(!portfolio.purge_expired_binary_position(first));
+    let rejected = OrderRejectedSpec::builder()
+        .instrument_id(id)
+        .client_order_id(cid)
+        .account_id(account)
+        .build();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Rejected(rejected))
+        .unwrap();
+    assert!(portfolio.purge_expired_binary_position(first));
+    assert!(!portfolio.purge_expired_binary_position(first));
+    assert_eq!(portfolio.net_position(&id), dec!(4));
+    assert!(cache.borrow().is_position_open(&second));
+    assert!(portfolio.purge_expired_binary_position(second));
+    assert!(portfolio.is_completely_net_flat());
+    assert!(
+        !cache
+            .borrow()
+            .has_positions(None, Some(&id), None, None, None)
+    );
+    assert_eq!(cache.borrow().account(&account).unwrap().balances(), before);
+    cache.borrow_mut().purge_instrument(id);
+    assert!(cache.borrow().instrument(&id).is_none());
+    assert!(cache.borrow_mut().check_integrity());
+}
+
+#[rstest]
 fn test_opening_one_long_position_updates_portfolio(
     mut portfolio: Portfolio,
     instrument_audusd: InstrumentAny,

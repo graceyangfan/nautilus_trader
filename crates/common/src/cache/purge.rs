@@ -27,6 +27,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
         VenueOrderId,
     },
+    instruments::InstrumentAny,
     orders::{Order, OrderAny},
     position::{Position, PositionReplayEvent},
 };
@@ -937,6 +938,46 @@ impl Cache {
         Ok(())
     }
 
+    /// Retires an open binary position from memory only after expiry and terminal orders.
+    ///
+    /// Returns the instrument and account for portfolio invalidation. This discards the
+    /// position and its snapshots without booking a close, changing cash or deleting persisted
+    /// data. Hosts retaining economic history should use normal settlement instead.
+    pub fn purge_expired_binary_position(
+        &mut self,
+        position_id: PositionId,
+        ts_now: UnixNanos,
+    ) -> Option<(InstrumentId, AccountId)> {
+        let cell = self.positions.get(&position_id)?.clone();
+        let position = cell.borrow();
+        let id = position.instrument_id;
+        let InstrumentAny::BinaryOption(option) = self.instrument(&id)? else {
+            return None;
+        };
+        if !position.is_open()
+            || option.expiration_ns.as_u64() == 0
+            || option.expiration_ns > ts_now
+            || self.has_non_terminal_orders(id)
+        {
+            return None;
+        }
+
+        self.remove_cached_position(position_id, Some(&position));
+        self.index.order_position.retain(|_, id| *id != position_id);
+        Some((id, position.account_id))
+    }
+
+    fn has_non_terminal_orders(&self, instrument_id: InstrumentId) -> bool {
+        self.index
+            .instrument_orders
+            .get(&instrument_id)
+            .is_some_and(|orders| {
+                orders
+                    .iter()
+                    .any(|id| !self.index.orders_closed.contains(id))
+            })
+    }
+
     // The caller removes forward order links once per purge batch
     fn purge_position_entry(
         &mut self,
@@ -968,8 +1009,15 @@ impl Cache {
 
         self.delete_position_from_database(position_id, purge_from_database)?;
 
-        // If position exists in cache, remove it and clean up position-specific indices
-        if let Some(ref pos) = position {
+        Ok(self.remove_cached_position(position_id, position.as_deref()))
+    }
+
+    fn remove_cached_position(
+        &mut self,
+        position_id: PositionId,
+        position: Option<&Position>,
+    ) -> PositionPurgeCleanup {
+        if let Some(pos) = position {
             self.positions.remove(&position_id);
 
             self.remove_position_filter_indexes(position_id, pos);
@@ -991,11 +1039,11 @@ impl Cache {
         // Always clean up position snapshots (even if position not in cache)
         self.position_snapshots.remove(&position_id);
         self.bump_position_snapshot_revision(position_id);
-        Ok(if position.is_some() {
+        if position.is_some() {
             PositionPurgeCleanup::RemoveOrderLinks
         } else {
             PositionPurgeCleanup::None
-        })
+        }
     }
 
     fn remove_position_filter_indexes(&mut self, position_id: PositionId, position: &Position) {
@@ -1113,18 +1161,11 @@ impl Cache {
             return;
         }
 
-        if !skip_order_guard && let Some(orders) = self.index.instrument_orders.get(&instrument_id)
-        {
-            let has_non_terminal = orders
-                .iter()
-                .any(|client_order_id| !self.index.orders_closed.contains(client_order_id));
-
-            if has_non_terminal {
-                log::warn!(
-                    "Instrument {instrument_id} has non-terminal orders when purging, skipping purge"
-                );
-                return;
-            }
+        if !skip_order_guard && self.has_non_terminal_orders(instrument_id) {
+            log::warn!(
+                "Instrument {instrument_id} has non-terminal orders when purging, skipping purge"
+            );
+            return;
         }
 
         if let Some(positions) = self.index.instrument_positions.get(&instrument_id) {

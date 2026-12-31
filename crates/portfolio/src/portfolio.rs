@@ -2521,6 +2521,56 @@ impl Portfolio {
         update_position(&self.cache, &self.clock, &self.inner, self.config, event);
     }
 
+    /// Retires an expired binary position without creating a trade or recording a payout.
+    ///
+    /// For hosts that track tradable inventory only. The cache keeps a position while
+    /// any order for the instrument is nonterminal. Reported balances remain venue-owned.
+    pub fn purge_expired_binary_position(&mut self, position_id: PositionId) -> bool {
+        let now = self.clock.borrow().timestamp_ns();
+        let Some((id, account_id)) = self
+            .cache
+            .borrow_mut()
+            .purge_expired_binary_position(position_id, now)
+        else {
+            return false;
+        };
+
+        {
+            let cache = self.cache.borrow();
+            let positions = cache.positions_open(None, Some(&id), None, None, None);
+            let mut inner = self.inner.borrow_mut();
+            inner.unrealized_pnls.swap_remove(&id);
+            if positions.is_empty() {
+                inner.net_positions.swap_remove(&id);
+                inner.pending_calcs.remove(&id);
+                inner.bar_close_prices.remove(&id);
+                for side in [PositionSide::Long, PositionSide::Short] {
+                    inner.last_prices.remove(&(id, side));
+                    inner.stale_prices.remove(&(id, side));
+                }
+                if let Some(scopes) = inner.venues_missing_price.get_mut(&id.venue) {
+                    for missing in scopes.values_mut() {
+                        missing.remove(&id);
+                    }
+                }
+            } else {
+                drop(inner);
+                self.update_net_position(
+                    &id,
+                    &positions.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                );
+            }
+        }
+        update_snapshot_timer_state(
+            &self.cache,
+            &self.clock,
+            &self.inner,
+            self.config,
+            account_id,
+        );
+        true
+    }
+
     fn update_net_position(&self, instrument_id: &InstrumentId, positions: &[&Position]) {
         let mut net_position = Decimal::ZERO;
 
