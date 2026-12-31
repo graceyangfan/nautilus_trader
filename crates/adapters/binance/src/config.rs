@@ -190,7 +190,7 @@ fn validate_filter_strings(name: &str, value: &serde_json::Value) -> anyhow::Res
 )]
 pub enum BinanceSpotMarketDataMode {
     #[default]
-    /// Spot SBE streams (requires Ed25519 credentials).
+    /// Spot SBE streams (requires an Ed25519 API key).
     Sbe,
     /// Force Spot public JSON streams (does not require credentials).
     Json,
@@ -218,7 +218,7 @@ pub struct BinanceDataClientConfig {
     pub environment: BinanceEnvironment,
     /// API key (Ed25519).
     pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 base64-encoded or PEM).
+    /// API secret for signed requests. Spot SBE market data ignores this field.
     pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
@@ -231,7 +231,7 @@ pub struct BinanceDataClientConfig {
     pub proxy_url: Option<SecretString>,
     /// Spot market-data transport mode.
     ///
-    /// - `Sbe` uses SBE streams and requires Ed25519 credentials.
+    /// - `Sbe` uses SBE streams and requires an Ed25519 API key.
     /// - `Json` forces public JSON streams with no credentials.
     #[builder(default)]
     pub spot_market_data_mode: BinanceSpotMarketDataMode,

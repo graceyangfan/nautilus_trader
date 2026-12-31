@@ -19,11 +19,10 @@
 //!
 //! Run with: `cargo run --example binance-spot-data-tester --package nautilus-binance --features examples`
 //!
-//! Requires environment variables based on the configured environment
-//! (Ed25519 keys are auto-detected):
-//! - Live: `BINANCE_API_KEY` / `BINANCE_API_SECRET`
-//! - Testnet: `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET`
-//! - Demo: `BINANCE_DEMO_API_KEY` / `BINANCE_DEMO_API_SECRET`
+//! Provide an Ed25519 API key for the configured environment:
+//! - Live: `BINANCE_API_KEY`
+//! - Testnet: `BINANCE_TESTNET_API_KEY`
+//! - Demo: `BINANCE_DEMO_API_KEY`
 
 use nautilus_binance::{
     common::{

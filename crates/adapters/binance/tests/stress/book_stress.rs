@@ -16,7 +16,7 @@
 //! Market-data fault injection with independent order book oracles.
 //!
 //! Run with adapter credentials unset, except `spot-sbe`, which reads an Ed25519 key from
-//! `BINANCE_API_KEY` and `BINANCE_API_SECRET`:
+//! `BINANCE_API_KEY`:
 //! `cargo test -p nautilus-binance --features examples --test binance-book-stress -- --product futures`
 //!
 //! Select the product with `--product`: `spot` (default, Spot mainnet JSON streams), `spot-sbe`

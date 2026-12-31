@@ -17,7 +17,7 @@
 //!
 //! This module provides two types of credentials:
 //! - [`Credential`]: HMAC SHA256 signing for REST API and standard WebSocket
-//! - [`Ed25519Credential`]: Ed25519 signing for WebSocket API and SBE streams
+//! - [`Ed25519Credential`]: Ed25519 signing for WebSocket API
 
 #![allow(unused_assignments)] // Fields are used in methods; false positive on some toolchains
 
@@ -40,6 +40,35 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::enums::{BinanceEnvironment, BinanceProductType};
 
+fn credential_env_vars(
+    environment: BinanceEnvironment,
+    product_type: BinanceProductType,
+) -> (&'static str, &'static str) {
+    match environment {
+        BinanceEnvironment::Testnet => match product_type {
+            BinanceProductType::Spot | BinanceProductType::Margin | BinanceProductType::Options => {
+                ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
+            }
+            BinanceProductType::UsdM | BinanceProductType::CoinM => (
+                "BINANCE_FUTURES_TESTNET_API_KEY",
+                "BINANCE_FUTURES_TESTNET_API_SECRET",
+            ),
+        },
+        BinanceEnvironment::Demo => ("BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"),
+        BinanceEnvironment::Live => ("BINANCE_API_KEY", "BINANCE_API_SECRET"),
+    }
+}
+
+/// Resolves the API key for the unsigned Spot SBE market data handshake.
+#[must_use]
+pub fn resolve_spot_sbe_api_key(
+    config_api_key: Option<String>,
+    environment: BinanceEnvironment,
+) -> Option<String> {
+    let (key_var, _) = credential_env_vars(environment, BinanceProductType::Spot);
+    config_api_key.or_else(|| std::env::var(key_var).ok())
+}
+
 /// Resolves API credentials from config or environment variables.
 ///
 /// Checks standard environment variables:
@@ -57,19 +86,7 @@ pub fn resolve_credentials(
     environment: BinanceEnvironment,
     product_type: BinanceProductType,
 ) -> anyhow::Result<(String, String)> {
-    let (key_var, secret_var) = match environment {
-        BinanceEnvironment::Testnet => match product_type {
-            BinanceProductType::Spot | BinanceProductType::Margin | BinanceProductType::Options => {
-                ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
-            }
-            BinanceProductType::UsdM | BinanceProductType::CoinM => (
-                "BINANCE_FUTURES_TESTNET_API_KEY",
-                "BINANCE_FUTURES_TESTNET_API_SECRET",
-            ),
-        },
-        BinanceEnvironment::Demo => ("BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"),
-        BinanceEnvironment::Live => ("BINANCE_API_KEY", "BINANCE_API_SECRET"),
-    };
+    let (key_var, secret_var) = credential_env_vars(environment, product_type);
 
     let api_key = config_api_key
         .or_else(|| std::env::var(key_var).ok())
@@ -247,7 +264,7 @@ impl std::error::Error for Ed25519CredentialError {}
 ///
 /// Binance supports two signing methods:
 /// - HMAC SHA256 (hex-encoded signature) for REST API and standard WebSocket
-/// - Ed25519 (base64-encoded signature) for WebSocket API and SBE streams
+/// - Ed25519 (base64-encoded signature) for WebSocket API
 ///
 /// The key type is detected from the secret format: if the secret decodes as
 /// a valid Ed25519 PKCS#8 private key, Ed25519 is used.

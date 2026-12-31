@@ -27,15 +27,11 @@
 //!
 //! Ed25519 authentication is **required** for SBE streams:
 //! - `BINANCE_API_KEY`: Ed25519 API key (required)
-//! - `BINANCE_API_SECRET`: Ed25519 private key in PEM format (required)
 
 use futures_util::StreamExt;
 use jiff::{Timestamp, tz::Offset};
 use nautilus_binance::{
-    common::{
-        credential::resolve_credentials,
-        enums::{BinanceEnvironment, BinanceProductType},
-    },
+    common::{credential::resolve_spot_sbe_api_key, enums::BinanceEnvironment},
     spot::{
         http::client::BinanceSpotHttpClient,
         sbe::stream::mantissa_to_f64,
@@ -53,13 +49,8 @@ use nautilus_network::websocket::TransportBackend;
 async fn main() -> anyhow::Result<()> {
     nautilus_common::logging::ensure_logging_initialized();
 
-    // Resolve credentials (required for SBE streams)
-    let (api_key, api_secret) = resolve_credentials(
-        None,
-        None,
-        BinanceEnvironment::Live,
-        BinanceProductType::Spot,
-    )?;
+    let api_key = resolve_spot_sbe_api_key(None, BinanceEnvironment::Live)
+        .ok_or_else(|| anyhow::anyhow!("Set BINANCE_API_KEY for Spot SBE market data"))?;
 
     log::info!("Fetching instruments from Binance Spot API...");
     let http_client = BinanceSpotHttpClient::new(
@@ -80,7 +71,7 @@ async fn main() -> anyhow::Result<()> {
     let mut ws_client = BinanceSpotWebSocketClient::new(
         None, // url (default SBE endpoint)
         Some(api_key),
-        Some(api_secret),
+        None, // unsigned handshake
         None, // heartbeat
         TransportBackend::default(),
     )?;

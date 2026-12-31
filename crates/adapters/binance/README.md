@@ -50,7 +50,9 @@ openssl genpkey -algorithm ed25519 -out binance_ed25519_private.pem
 openssl pkey -in binance_ed25519_private.pem -pubout -out binance_ed25519_public.pem
 ```
 
-Set credentials via environment variables:
+Spot SBE market data needs only `BINANCE_API_KEY`. Keep the private key off data-only hosts.
+
+For signed requests, set both environment variables:
 
 ```bash
 export BINANCE_API_KEY="your-api-key-from-binance"

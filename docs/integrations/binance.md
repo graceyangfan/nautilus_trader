@@ -975,12 +975,12 @@ CARGO_BUILD_JOBS=16 bash scripts/strip-adapter-env.bash \
 
 `--product` selects the venue:
 
-| Product          | Venue                                                                       |
-| ---------------- | --------------------------------------------------------------------------- |
-| `spot` (default) | Spot mainnet JSON streams.                                                  |
-| `spot-sbe`       | Spot mainnet SBE streams; reads `BINANCE_API_KEY` and `BINANCE_API_SECRET`. |
-| `futures`        | USD-M testnet.                                                              |
-| `coinm`          | COIN-M testnet.                                                             |
+| Product          | Venue                                             |
+| ---------------- | ------------------------------------------------- |
+| `spot` (default) | Spot mainnet JSON streams.                        |
+| `spot-sbe`       | Spot mainnet SBE streams using `BINANCE_API_KEY`. |
+| `futures`        | USD-M testnet.                                    |
+| `coinm`          | COIN-M testnet.                                   |
 
 Run `spot-sbe` without `strip-adapter-env.bash`, which unsets the API key it needs.
 
@@ -1577,7 +1577,7 @@ Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/
 | `environment`                      | `Live`    | One of `Live`, `Testnet`, or `Demo`.                                           |
 | `base_url_http`                    | `None`    | Optional HTTP endpoint override.                                               |
 | `base_url_ws`                      | `None`    | Optional market WebSocket endpoint override.                                   |
-| `api_key` / `api_secret`           | `None`    | Required for Spot SBE; optional for public JSON and Futures data.              |
+| `api_key` / `api_secret`           | `None`    | Spot SBE uses only `api_key`. Both are optional for JSON and Futures data.     |
 | `spot_market_data_mode`            | `Sbe`     | `Json` keeps the credential-free Global Spot path. Binance US requires `Json`. |
 | `use_usdm_raw_trades`              | `False`   | Subscribe USD-M trades to raw `<symbol>@trade` instead of `<symbol>@aggTrade`. |
 | `instrument_provider`              | default   | Loading, filters, parser-warning, and commission policy.                       |
@@ -1646,14 +1646,16 @@ registered as a generic crypto currency rather than failing.
 `spot_market_data_mode` on `BinanceDataClientConfig` selects the Spot data transport. It affects Spot only.
 Futures is unchanged.
 
-| Mode   | Credentials        | Quotes       |
-| ------ | ------------------ | ------------ |
-| `Sbe`  | Ed25519 (required) | `bestBidAsk` |
-| `Json` | None (public)      | `bookTicker` |
+| Mode   | Credentials     | Quotes       |
+| ------ | --------------- | ------------ |
+| `Sbe`  | Ed25519 API key | `bestBidAsk` |
+| `Json` | None (public)   | `bookTicker` |
 
-`Sbe` (default) uses Binance Simple Binary Encoding streams and requires Ed25519 keys (see
-[Key types](#key-types)). The client refuses to connect without them. `Json` uses public streams with no
-credentials.
+`Sbe` (default) requires an API key registered with Binance as Ed25519. Set `api_key` or the
+[environment variable](#environments) for the selected environment. The client sends
+`X-MBX-APIKEY` during the [market data handshake](https://github.com/binance/binance-spot-api-docs/blob/master/sbe-market-data-streams.md).
+No private key, signature, or trading permissions are required. Binance enforces key type
+and any IP restrictions. `Json` uses public streams without credentials.
 
 Full Spot `BookDeltas` subscriptions use the `<symbol>@depth` diff-depth stream on the selected
 transport, with REST snapshot synchronization. Explicit depth subscriptions use partial-book snapshots
@@ -1739,7 +1741,7 @@ from the releases page and run it to generate a keypair.
 
 **Using with NautilusTrader**
 
-Set the private key as your API secret:
+For signed requests, set the private key as your API secret:
 
 ```bash
 export BINANCE_API_KEY="your-api-key-from-binance"

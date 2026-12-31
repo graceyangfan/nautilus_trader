@@ -61,12 +61,9 @@ use super::{
     messages::{BinanceSpotWsMessage, BinanceSpotWsStreamsCommand},
     subscription::{MAX_CONNECTIONS, MAX_STREAMS_PER_CONNECTION},
 };
-use crate::common::{
-    consts::{
-        BINANCE_API_KEY_HEADER, BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION, BINANCE_SPOT_SBE_WS_URL,
-        BINANCE_WS_CONNECTION_QUOTA, BINANCE_WS_SUBSCRIPTION_QUOTA,
-    },
-    credential::Ed25519Credential,
+use crate::common::consts::{
+    BINANCE_API_KEY_HEADER, BINANCE_RATE_LIMIT_KEY_SUBSCRIPTION, BINANCE_SPOT_SBE_WS_URL,
+    BINANCE_WS_CONNECTION_QUOTA, BINANCE_WS_SUBSCRIPTION_QUOTA,
 };
 
 // State for a single WebSocket connection within the pool
@@ -90,7 +87,7 @@ struct ConnectionSlot {
 #[derive(Clone)]
 pub struct BinanceSpotWebSocketClient {
     url: ConnectionUrl,
-    credential: Option<Arc<Ed25519Credential>>,
+    api_key: Option<SecretString>,
     heartbeat: Option<u64>,
     signal: Arc<AtomicBool>,
     slots: Arc<ConnectionSlots>,
@@ -109,7 +106,7 @@ impl Debug for BinanceSpotWebSocketClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(BinanceSpotWebSocketClient))
             .field("url", &self.url)
-            .field("credential", &self.credential.as_ref().map(|_| REDACTED))
+            .field("api_key", &self.api_key.as_ref().map(|_| REDACTED))
             .field("heartbeat", &self.heartbeat)
             .finish_non_exhaustive()
     }
@@ -124,37 +121,31 @@ impl Default for BinanceSpotWebSocketClient {
 impl BinanceSpotWebSocketClient {
     /// Creates a new [`BinanceSpotWebSocketClient`] instance.
     ///
+    /// Binance checks the Ed25519 API key at handshake. The legacy secret argument
+    /// is ignored because market data streams do not sign requests.
+    ///
     /// # Errors
     ///
-    /// Returns an error if credential creation fails.
+    /// Returns an error if the supplied API key is blank.
     pub fn new(
         url: Option<String>,
         api_key: Option<String>,
-        api_secret: Option<String>,
+        _api_secret: Option<String>,
         heartbeat: Option<u64>,
         transport_backend: TransportBackend,
     ) -> anyhow::Result<Self> {
         let url = url.unwrap_or(BINANCE_SPOT_SBE_WS_URL.to_string());
 
-        let credential = match (
-            api_key.map(SecretString::from),
-            api_secret.map(SecretString::from),
-        ) {
-            (Some(key), Some(secret)) => {
-                let credential = Ed25519Credential::new(key, secret).map_err(|e| {
-                    anyhow::anyhow!(
-                        "Binance Spot SBE market-data streams require an Ed25519 API key \
-                         (HMAC keys are not supported): {e}"
-                    )
-                })?;
-                Some(Arc::new(credential))
-            }
-            _ => None,
-        };
+        if let Some(key) = &api_key {
+            anyhow::ensure!(
+                !key.trim().is_empty(),
+                "Binance Spot SBE API key cannot be blank"
+            );
+        }
 
         Ok(Self {
             url: url.into(),
-            credential,
+            api_key: api_key.map(SecretString::from),
             heartbeat,
             signal: Arc::new(AtomicBool::new(false)),
             slots: Arc::new(ConnectionSlots(Mutex::new(Vec::new()))),
@@ -189,10 +180,10 @@ impl BinanceSpotWebSocketClient {
         self
     }
 
-    /// Returns whether API credentials are configured.
+    /// Returns whether an API key is configured.
     #[must_use]
     pub fn has_credentials(&self) -> bool {
-        self.credential.is_some()
+        self.api_key.is_some()
     }
 
     /// Returns whether any connection in the pool is active.
@@ -587,10 +578,10 @@ impl BinanceSpotWebSocketClient {
 
         let mut headers = create_standard_nautilus_headers();
 
-        if let Some(ref cred) = self.credential {
+        if let Some(ref api_key) = self.api_key {
             headers.push((
                 BINANCE_API_KEY_HEADER.to_string(),
-                cred.api_key().to_string(),
+                api_key.expose_secret().to_string(),
             ));
         }
 
@@ -861,31 +852,34 @@ mod tests {
     }
 
     #[rstest]
-    fn test_new_rejects_hmac_secret_with_actionable_error() {
-        // An all-zero 48-byte buffer base64-encodes to a non-Ed25519 secret
-        // (no PKCS#8 OID), standing in for an HMAC key. SBE market-data streams
-        // require Ed25519, so construction must fail with guidance that names
-        // HMAC, not the raw OID error.
-        let secret = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0_u8; 48]);
+    #[case::key_only(None)]
+    #[case::legacy_secret(Some("unused-secret".to_string()))]
+    fn test_sbe_api_key_without_signing(#[case] secret: Option<String>) {
+        let client = BinanceSpotWebSocketClient::new(
+            None,
+            Some("test-api-key".to_string()),
+            secret,
+            None,
+            TransportBackend::default(),
+        )
+        .unwrap();
 
+        assert!(client.has_credentials());
+        let debug = format!("{client:?}");
+        assert!(!debug.contains("test-api-key"));
+        assert!(!debug.contains("unused-secret"));
+    }
+
+    #[rstest]
+    fn test_sbe_rejects_blank_api_key() {
         let result = BinanceSpotWebSocketClient::new(
             None,
-            Some("test_key".to_string()),
-            Some(secret),
+            Some("  ".to_string()),
+            None,
             None,
             TransportBackend::default(),
         );
-
-        let err = result.expect_err("HMAC secret must be rejected");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("Ed25519"),
-            "error should mention Ed25519, was: {msg}"
-        );
-        assert!(
-            msg.contains("HMAC"),
-            "error should mention HMAC, was: {msg}"
-        );
+        assert!(result.is_err());
     }
 
     #[rstest]

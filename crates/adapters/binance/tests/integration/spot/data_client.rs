@@ -925,8 +925,8 @@ fn create_test_data_client_with_mode(
     let config = BinanceDataClientConfig {
         base_url_http: Some(base_url_http),
         base_url_ws: Some(base_url_ws),
-        api_key: Some(TEST_API_KEY.into()),
-        api_secret: Some(TEST_API_SECRET.into()),
+        api_key: (spot_market_data_mode == BinanceSpotMarketDataMode::Sbe)
+            .then(|| TEST_API_KEY.into()),
         spot_market_data_mode,
         ..Default::default()
     };

@@ -30,6 +30,7 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
+    http::HeaderMap,
     response::Response,
     routing::get,
 };
@@ -44,6 +45,7 @@ use serde_json::json;
 struct TestServerState {
     connection_count: Arc<tokio::sync::Mutex<usize>>,
     total_connections: Arc<AtomicUsize>,
+    keyed_handshakes: Arc<AtomicUsize>,
     subscribed_streams: Arc<tokio::sync::Mutex<Vec<String>>>,
     received_messages: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
     disconnect_trigger: Arc<AtomicBool>,
@@ -57,6 +59,7 @@ impl Default for TestServerState {
         Self {
             connection_count: Arc::new(tokio::sync::Mutex::new(0)),
             total_connections: Arc::new(AtomicUsize::new(0)),
+            keyed_handshakes: Arc::new(AtomicUsize::new(0)),
             subscribed_streams: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             received_messages: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             disconnect_trigger: Arc::new(AtomicBool::new(false)),
@@ -82,7 +85,17 @@ impl TestServerState {
 }
 
 // WebSocket handler
-async fn handle_websocket(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
+async fn handle_websocket(
+    ws: WebSocketUpgrade,
+    State(state): State<TestServerState>,
+    headers: HeaderMap,
+) -> Response {
+    if headers
+        .get("X-MBX-APIKEY")
+        .is_some_and(|key| key == "test-api-key")
+    {
+        state.keyed_handshakes.fetch_add(1, Ordering::Relaxed);
+    }
     ws.on_upgrade(|socket| handle_socket(socket, state))
 }
 
@@ -815,7 +828,14 @@ async fn test_pool_single_batch_at_limit_uses_one_connection() {
 #[tokio::test]
 async fn test_reconnection_after_server_drop() {
     let (addr, state) = start_test_server().await.unwrap();
-    let mut client = create_test_client(&addr);
+    let mut client = BinanceSpotWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        Some("test-api-key".to_string()),
+        None,
+        None,
+        TransportBackend::default(),
+    )
+    .unwrap();
 
     client.connect().await.unwrap();
 
@@ -850,6 +870,11 @@ async fn test_reconnection_after_server_drop() {
     assert!(
         state.total_connections() > initial_total,
         "Expected at least one reconnection"
+    );
+
+    assert_eq!(
+        state.keyed_handshakes.load(Ordering::Relaxed),
+        state.total_connections()
     );
 
     client.close().await.unwrap();

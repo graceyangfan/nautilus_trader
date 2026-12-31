@@ -49,6 +49,7 @@ use nautilus_core::{
     AtomicMap, Params,
     datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
     nanos::UnixNanos,
+    string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -90,7 +91,7 @@ use crate::{
             BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
             BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
-        credential::resolve_credentials,
+        credential::resolve_spot_sbe_api_key,
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_spot as depth_request_weight,
         instruments::spawn_instrument_request,
@@ -173,7 +174,7 @@ impl BinanceSpotDataClient {
     /// - The configuration is invalid.
     /// - The configured product differs from [`BinanceProductType::Spot`].
     /// - The HTTP or SBE WebSocket client fails to initialize.
-    pub fn new(client_id: ClientId, config: BinanceDataClientConfig) -> anyhow::Result<Self> {
+    pub fn new(client_id: ClientId, mut config: BinanceDataClientConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let product_type = config.product_type;
         anyhow::ensure!(
@@ -188,14 +189,16 @@ impl BinanceSpotDataClient {
                 get_http_base_url_with_us(config.product_type, config.environment, true).to_string()
             })
         });
-        let api_key = config
-            .api_key
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        let api_secret = config
-            .api_secret
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
+        // SBE authenticates only the WebSocket handshake. Spot market data REST calls are public.
+        let sbe_api_key = if spot_market_data_mode == BinanceSpotMarketDataMode::Sbe {
+            config.api_secret = None;
+            resolve_spot_sbe_api_key(
+                config.api_key.take().map(SecretString::into_inner),
+                config.environment,
+            )
+        } else {
+            None
+        };
         let proxy_url = config
             .proxy_url
             .as_ref()
@@ -204,8 +207,14 @@ impl BinanceSpotDataClient {
         let http_client = BinanceSpotHttpClient::new_with_json_responses(
             config.environment,
             clock,
-            api_key.clone(),
-            api_secret.clone(),
+            config
+                .api_key
+                .as_ref()
+                .map(|value| value.expose_secret().to_owned()),
+            config
+                .api_secret
+                .as_ref()
+                .map(|value| value.expose_secret().to_owned()),
             base_url_http,
             Some(config.recv_window_ms),
             None, // timeout_secs
@@ -215,32 +224,16 @@ impl BinanceSpotDataClient {
         .with_us_depth_limit(config.us)
         .with_retry_config(config.retry_config());
 
-        let creds = if spot_market_data_mode == BinanceSpotMarketDataMode::Sbe {
-            resolve_credentials(api_key, api_secret, config.environment, config.product_type)
-                .inspect_err(|e| {
-                    log::warn!(
-                        "Failed to resolve Binance API credentials ({e}). \
-                     Spot SBE WebSocket streams require an Ed25519 API key. \
-                     Set the appropriate env vars for your environment, \
-                     or provide api_key/api_secret in the data client config"
-                    );
-                })
-                .ok()
-        } else {
-            None
-        };
-
         let socket_factory = SocketControlFactory::new(client_id, Some(*BINANCE_VENUE));
         let ws_client = match spot_market_data_mode {
-            // SBE streams require Ed25519 authentication
             BinanceSpotMarketDataMode::Sbe => SpotWsClient::Sbe(
                 BinanceSpotWebSocketClient::new(
                     Some(resolve_spot_sbe_ws_url(
                         config.base_url_ws.clone(),
                         config.environment,
                     )),
-                    creds.as_ref().map(|(k, _)| k.clone()),
-                    creds.as_ref().map(|(_, s)| s.clone()),
+                    sbe_api_key,
+                    None,
                     Some(BINANCE_WS_HEARTBEAT_SECS),
                     config.transport_backend,
                 )?
@@ -1142,9 +1135,9 @@ impl DataClient for BinanceSpotDataClient {
             && !self.ws_client.has_credentials()
         {
             anyhow::bail!(
-                "Binance Spot market data mode SBE requires Ed25519 API credentials. \
-                 Set the appropriate env vars for your environment, \
-                 or provide api_key/api_secret in the data client config"
+                "Binance Spot SBE requires an Ed25519 API key. \
+                 Set api_key in the data client config or the API key environment variable \
+                 for the selected environment. Public JSON streams require no key."
             );
         }
 
@@ -2766,19 +2759,35 @@ mod tests {
         let config = BinanceDataClientConfig {
             environment,
             api_key: Some("test-api-key".into()),
-            api_secret: Some(
-                "MC4CAQAwBQYDK2VwBCIEIJ1hsZ3v/VpguoRK9JLsLMREScVpezJpGXA7rAMcrn9g".into(),
-            ),
             ..Default::default()
         };
 
         let client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
+        assert!(client.ws_client.has_credentials());
+        assert!(!client.http_client.has_credentials());
         let debug = format!("{:?}", client.ws_client);
 
         assert!(
             debug.contains(&format!("url: {expected_origin:?}")),
             "unexpected client: {debug}"
         );
+    }
+
+    #[rstest]
+    fn test_spot_sbe_ignores_signing_secret() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
+        let config = BinanceDataClientConfig {
+            api_key: Some("test-api-key".into()),
+            api_secret: Some("unused-secret".into()),
+            ..Default::default()
+        };
+
+        let client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
+
+        assert!(client.ws_client.has_credentials());
+        assert!(!client.http_client.has_credentials());
+        assert!(client.config.api_secret.is_none());
     }
 
     #[rstest]
